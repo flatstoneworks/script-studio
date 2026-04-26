@@ -293,10 +293,19 @@ small,
   border-bottom: 1px solid var(--line);
   background: hsl(var(--card) / 0.86);
   backdrop-filter: blur(18px);
-  padding: 0 clamp(20px, 5vw, 72px) 0 clamp(10px, 2.5vw, 36px);
+  padding: 0 calc(var(--space) * 3) 0 clamp(10px, 2.5vw, 36px);
   min-width: 0;
   min-height: 48px;
   z-index: 1;
+}
+
+.topbar-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: calc(var(--space) * 2);
+  flex: 0 0 auto;
 }
 
 .icon-button {
@@ -420,6 +429,242 @@ small,
   align-items: center;
   gap: calc(var(--space) * 1.5);
   flex: 0 0 auto;
+}
+
+.spin-icon {
+  animation: spin 900ms linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.notification-wrapper {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.notification-button {
+  position: relative;
+}
+
+.notification-button.active {
+  background: hsl(var(--primary) / 0.14);
+}
+
+.notification-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  background: var(--accent);
+  color: hsl(var(--primary-foreground));
+  font-size: 10px;
+  font-weight: 700;
+  box-shadow: 0 0 0 2px var(--panel);
+}
+
+.notification-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.notification-panel {
+  position: absolute;
+  top: calc(100% + var(--space) * 2);
+  right: 0;
+  z-index: 50;
+  width: min(390px, calc(100vw - 24px));
+  max-height: min(520px, calc(100vh - 72px));
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+
+.notification-head {
+  min-height: calc(var(--space) * 11);
+  padding: 0 calc(var(--space) * 3);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+}
+
+.notification-head .icon-button {
+  width: calc(var(--space) * 7);
+  min-height: calc(var(--space) * 7);
+}
+
+.notification-empty {
+  padding: calc(var(--space) * 8) calc(var(--space) * 4);
+  display: grid;
+  place-items: center;
+  gap: calc(var(--space) * 2);
+  color: var(--muted);
+  text-align: center;
+}
+
+.notification-list {
+  max-height: calc(min(520px, 100vh - 72px) - 44px);
+  overflow: auto;
+}
+
+.notification-section-title {
+  min-height: calc(var(--space) * 8);
+  display: flex;
+  align-items: center;
+  gap: calc(var(--space) * 1.5);
+  padding: 0 calc(var(--space) * 3);
+  border-bottom: 1px solid var(--line);
+  background: hsl(var(--surface-faint));
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.notification-section-body {
+  display: grid;
+}
+
+.notification-item {
+  width: 100%;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: flex-start;
+  gap: calc(var(--space) * 2.5);
+  padding: calc(var(--space) * 3);
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+}
+
+.notification-item:hover,
+.notification-item:focus-visible {
+  background: hsl(var(--hover-bg) / 0.42);
+  outline: none;
+}
+
+.notification-status {
+  width: calc(var(--space) * 8);
+  height: calc(var(--space) * 8);
+  border-radius: var(--radius-md);
+  display: grid;
+  place-items: center;
+  background: hsl(var(--primary) / 0.14);
+  color: var(--accent);
+}
+
+.notification-status-completed {
+  background: hsl(var(--status-success) / 0.14);
+  color: hsl(var(--status-success));
+}
+
+.notification-status-failed {
+  background: hsl(var(--status-error) / 0.14);
+  color: hsl(var(--status-error));
+}
+
+.notification-copy,
+.notification-title-row,
+.notification-meta,
+.notification-error {
+  min-width: 0;
+}
+
+.notification-copy {
+  display: grid;
+  gap: calc(var(--space) * 1);
+}
+
+.notification-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(var(--space) * 2);
+}
+
+.notification-title-row strong,
+.notification-title-row small,
+.notification-meta,
+.notification-error span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notification-title-row strong {
+  font-size: var(--text-base);
+  font-weight: 600;
+}
+
+.notification-title-row small {
+  max-width: 120px;
+  border-radius: 999px;
+  padding: 1px calc(var(--space) * 1.5);
+  background: hsl(var(--surface-faint));
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+
+.notification-meta {
+  display: flex;
+  align-items: center;
+  gap: calc(var(--space) * 1.5);
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+
+.notification-error {
+  display: flex;
+  align-items: center;
+  gap: var(--space);
+  color: var(--danger);
+  font-size: var(--text-sm);
+}
+
+.copy-error-button,
+.notification-dismiss {
+  width: calc(var(--space) * 6);
+  min-height: calc(var(--space) * 6);
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: inherit;
+}
+
+.notification-dismiss {
+  color: var(--muted);
+}
+
+.notification-progress {
+  height: 4px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: hsl(var(--muted) / 0.16);
+}
+
+.notification-progress span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 200ms ease;
 }
 
 .workspace {
@@ -1006,6 +1251,21 @@ small,
   color: var(--muted);
 }
 
+.ai-provider-list {
+  display: grid;
+  gap: calc(var(--space) * 2.5);
+  margin-bottom: calc(var(--space) * 3);
+}
+
+.ai-provider-card {
+  display: grid;
+  gap: calc(var(--space) * 2);
+  padding: calc(var(--space) * 3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: hsl(var(--surface-faint));
+}
+
 .check {
   display: inline-flex;
   align-items: center;
@@ -1160,6 +1420,60 @@ blockquote {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.agent-job-list {
+  display: grid;
+  gap: calc(var(--space) * 1.5);
+  padding-top: calc(var(--space) * 1);
+}
+
+.agent-job-row {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: calc(var(--space) * 2);
+  padding: calc(var(--space) * 1.5) calc(var(--space) * 2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: hsl(var(--surface-faint));
+  color: var(--muted);
+}
+
+.agent-job-row svg {
+  color: var(--accent);
+}
+
+.agent-job-completed svg {
+  color: hsl(var(--status-success));
+}
+
+.agent-job-failed svg,
+.agent-job-failed span {
+  color: var(--danger);
+}
+
+.agent-job-row div {
+  min-width: 0;
+  display: grid;
+}
+
+.agent-job-row strong,
+.agent-job-row span,
+.agent-job-row small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-job-row strong {
+  color: var(--text);
+  font-size: var(--text-sm);
+}
+
+.agent-job-row span,
+.agent-job-row small {
+  font-size: var(--text-xs);
 }
 
 .proposal-card {

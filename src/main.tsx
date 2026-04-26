@@ -2,11 +2,16 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { marked } from "marked";
 import {
+  Bell,
   BookOpen,
+  Bot,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  CheckCircle2,
+  Clock,
   Cloud,
+  Copy,
   FileText,
   FilePlus,
   Folder,
@@ -14,6 +19,7 @@ import {
   FolderOpen,
   History,
   Library,
+  Loader2,
   MessageSquarePlus,
   Moon,
   PanelLeftClose,
@@ -22,13 +28,17 @@ import {
   Settings,
   Sparkles,
   Sun,
-  Upload
+  Terminal,
+  Upload,
+  X,
+  XCircle
 } from "lucide-react";
 import "./styles.css";
 
 type DocumentType = "summary" | "chapter" | "note";
 type Status = "open" | "in_discussion" | "accepted" | "rejected" | "resolved" | "superseded" | "stale";
 type Operation = "replace_selection" | "insert_after_selection" | "delete_selection" | "replace_document";
+type AgentJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 
 interface DocumentMeta {
   path: string;
@@ -89,6 +99,25 @@ interface Version {
   createdAt: string;
 }
 
+interface AgentJob {
+  id: string;
+  provider: string;
+  providerName: string;
+  threadId: string;
+  documentPath: string;
+  instruction: string;
+  selectedText?: string;
+  status: AgentJobStatus;
+  progress: number;
+  createdAt: string;
+  startedAt?: string;
+  completedAt?: string;
+  error?: string;
+  result?: string;
+  proposalId?: string;
+  command?: string;
+}
+
 interface SettingsState {
   title: string;
   currentActorId: string;
@@ -111,6 +140,7 @@ interface BookState {
   documents: DocumentMeta[];
   threads: Thread[];
   versions: Version[];
+  agentJobs: AgentJob[];
   integrations: {
     notion: {
       hasToken: boolean;
@@ -256,8 +286,24 @@ function App() {
 
   const agentOptions = React.useMemo(() => buildAgentOptions(state?.settings), [state?.settings]);
   const actorNameById = React.useMemo(() => {
-    return new Map((state?.settings.actors ?? []).map((actor) => [actor.id, actor.name]));
-  }, [state?.settings.actors]);
+    const entries: Array<[string, string]> = (state?.settings.actors ?? []).map((actor) => [actor.id, actor.name]);
+    for (const [id] of Object.entries(state?.settings.aiProviders ?? {})) {
+      entries.push([id, formatProviderName(id)]);
+    }
+    return new Map(entries);
+  }, [state?.settings.actors, state?.settings.aiProviders]);
+  const hasActiveAgentJobs = state?.agentJobs.some((job) => isAgentJobActive(job.status)) ?? false;
+
+  React.useEffect(() => {
+    if (!state || !hasActiveAgentJobs) return;
+    const timer = window.setInterval(() => {
+      void api
+        .request<BookState>("/api/state")
+        .then(load)
+        .catch((err) => setError(errorMessage(err)));
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [state?.repoPath, hasActiveAgentJobs]);
   const documentHtml = React.useMemo(() => {
     const highlights: DocumentHighlight[] = visibleThreads
       .filter((thread) => thread.anchor.type === "selection" && thread.anchor.selectedText)
@@ -462,11 +508,14 @@ function App() {
     const request = thread.items.find((item) => item.type === "comment" || item.type === "question") ?? thread.items[0];
     try {
       await load(
-        await api.request<BookState>(`/api/threads/${thread.id}/items`, {
+        await api.request<BookState>("/api/ai/request", {
           method: "POST",
           body: JSON.stringify({
-            type: "ai_request",
-            body: `Ask ${agent.name} to propose an edit for this request.${request?.body ? `\n\nRequest: ${request.body}` : ""}`
+            threadId: thread.id,
+            documentPath: thread.documentPath,
+            selectedText: thread.anchor.selectedText,
+            instruction: request?.body ?? "",
+            provider: agent.id
           })
         })
       );
@@ -501,6 +550,20 @@ function App() {
     try {
       const result = await api.request<{ path: string }>(`/api/export/${format}`, { method: "POST" });
       setError(`Export written to ${result.path}`);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  async function updateSettings(nextSettings: SettingsState) {
+    try {
+      await load(
+        await api.request<BookState>("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify(nextSettings)
+        })
+      );
+      setError("Settings saved.");
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -793,13 +856,22 @@ function App() {
             <strong>{settingsOpen ? "Settings" : activeDoc?.title ?? "No document"}</strong>
             <span>{settingsOpen ? state.settings.title : activeDoc?.path}</span>
           </div>
-          {!settingsOpen && <VersionChip versions={state.versions} documentPath={activeDoc?.path} />}
-          <button className="icon-button" onClick={() => setTheme(theme === "dark" ? "light" : "dark")} title="Toggle theme">
-            {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
-          </button>
-          <button className="icon-button" onClick={() => setRightOpen(!rightOpen)} title="Toggle threads">
-            {rightOpen ? <PanelRightClose size={18} /> : <ChevronLeft size={18} />}
-          </button>
+          <div className="topbar-actions">
+            {!settingsOpen && <VersionChip versions={state.versions} documentPath={activeDoc?.path} />}
+            <AgentNotifications
+              jobs={state.agentJobs}
+              focusJob={(job) => {
+                setActiveDocument(job.documentPath);
+                setFocusedThreadId(job.threadId);
+              }}
+            />
+            <button className="icon-button" onClick={() => setTheme(theme === "dark" ? "light" : "dark")} title="Toggle theme">
+              {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
+            </button>
+            <button className="icon-button" onClick={() => setRightOpen(!rightOpen)} title="Toggle threads">
+              {rightOpen ? <PanelRightClose size={18} /> : <ChevronLeft size={18} />}
+            </button>
+          </div>
         </header>
 
         <section className="reader" onScroll={handleReaderScroll} style={{ "--reader-font-size": `${readerFontSize}px` } as React.CSSProperties}>
@@ -820,6 +892,7 @@ function App() {
               settings={state.settings}
               hasNotionToken={state.integrations.notion.hasToken}
               exportBook={exportBook}
+              updateSettings={updateSettings}
               updateNotion={updateNotion}
               testNotion={testNotion}
               publishActiveDocument={publishActiveDocument}
@@ -869,6 +942,7 @@ function App() {
                 thread={thread}
                 focused={thread.id === focusedThreadId}
                 agentOptions={agentOptions}
+                agentJobs={state.agentJobs.filter((job) => job.threadId === thread.id)}
                 actorNameById={actorNameById}
                 askAgent={askAgent}
                 focus={() => setFocusedThreadId(thread.id)}
@@ -898,6 +972,160 @@ function VersionChip({ versions, documentPath }: { versions: Version[]; document
     <div className="version-chip">
       <History size={15} />
       <span>{latest ? latest.commitHash.slice(0, 7) : "draft"}</span>
+    </div>
+  );
+}
+
+function AgentNotifications({ jobs, focusJob }: { jobs: AgentJob[]; focusJob: (job: AgentJob) => void }) {
+  const [open, setOpen] = React.useState(false);
+  const [dismissedActiveIds, setDismissedActiveIds] = React.useState<Set<string>>(new Set());
+  const sortedJobs = React.useMemo(() => sortAgentJobs(jobs), [jobs]);
+  const activeJobs = sortedJobs.filter((job) => isAgentJobActive(job.status) && !dismissedActiveIds.has(job.id));
+  const recentJobs = sortedJobs.filter((job) => !isAgentJobActive(job.status)).slice(0, 10);
+  const totalCount = activeJobs.length + recentJobs.length;
+
+  function openJob(job: AgentJob) {
+    focusJob(job);
+    setOpen(false);
+  }
+
+  return (
+    <div className="notification-wrapper">
+      <button
+        className={open ? "active icon-button notification-button" : "icon-button notification-button"}
+        onClick={() => setOpen(!open)}
+        title="Agent activity"
+        aria-label="Agent activity"
+      >
+        <Bell size={18} />
+        {activeJobs.length > 0 && <span className="notification-badge">{activeJobs.length > 9 ? "9+" : activeJobs.length}</span>}
+      </button>
+      {open && (
+        <>
+          <button className="notification-scrim" onClick={() => setOpen(false)} aria-label="Close activity" />
+          <div className="notification-panel">
+            <div className="notification-head">
+              <strong>Activity</strong>
+              <button className="icon-button" onClick={() => setOpen(false)} title="Close activity" aria-label="Close activity">
+                <X size={15} />
+              </button>
+            </div>
+            {totalCount === 0 ? (
+              <div className="notification-empty">
+                <Bell size={28} />
+                <span>No recent agent activity</span>
+              </div>
+            ) : (
+              <div className="notification-list">
+                {activeJobs.length > 0 && (
+                  <NotificationSection title={`In Progress (${activeJobs.length})`} icon={<Loader2 size={13} className="spin-icon" />}>
+                    {activeJobs.map((job) => (
+                      <AgentNotificationItem
+                        key={job.id}
+                        job={job}
+                        active
+                        openJob={openJob}
+                        dismiss={(event) => {
+                          event.stopPropagation();
+                          setDismissedActiveIds((current) => new Set(current).add(job.id));
+                        }}
+                      />
+                    ))}
+                  </NotificationSection>
+                )}
+                {recentJobs.length > 0 && (
+                  <NotificationSection title={`Recent (${recentJobs.length})`} icon={<Clock size={13} />}>
+                    {recentJobs.map((job) => (
+                      <AgentNotificationItem key={job.id} job={job} openJob={openJob} />
+                    ))}
+                  </NotificationSection>
+                )}
+              </div>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function NotificationSection({ title, icon, children }: { title: string; icon: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <section className="notification-section">
+      <div className="notification-section-title">
+        {icon}
+        <span>{title}</span>
+      </div>
+      <div className="notification-section-body">{children}</div>
+    </section>
+  );
+}
+
+function AgentNotificationItem({
+  job,
+  active = false,
+  openJob,
+  dismiss
+}: {
+  job: AgentJob;
+  active?: boolean;
+  openJob: (job: AgentJob) => void;
+  dismiss?: (event: React.MouseEvent) => void;
+}) {
+  const Icon = job.status === "failed" ? XCircle : job.status === "completed" ? CheckCircle2 : Bot;
+  return (
+    <div
+      className="notification-item"
+      role="button"
+      tabIndex={0}
+      onClick={() => openJob(job)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          openJob(job);
+        }
+      }}
+    >
+      <span className={`notification-status notification-status-${job.status}`}>
+        {active ? <Loader2 size={16} className="spin-icon" /> : <Icon size={16} />}
+      </span>
+      <span className="notification-copy">
+        <span className="notification-title-row">
+          <strong>{job.instruction}</strong>
+          <small>{job.providerName}</small>
+        </span>
+        <span className="notification-meta">
+          {agentJobStatusText(job)}
+          <span aria-hidden="true">·</span>
+          {formatRelativeTime(job.completedAt ?? job.startedAt ?? job.createdAt)}
+        </span>
+        {job.error && (
+          <span className="notification-error">
+            <span>{job.error}</span>
+            <button
+              className="copy-error-button"
+              onClick={(event) => {
+                event.stopPropagation();
+                void navigator.clipboard?.writeText(job.error ?? "");
+              }}
+              title="Copy error"
+              aria-label="Copy error"
+            >
+              <Copy size={12} />
+            </button>
+          </span>
+        )}
+        {active && (
+          <span className="notification-progress">
+            <span style={{ width: `${job.progress}%` }} />
+          </span>
+        )}
+      </span>
+      {dismiss && (
+        <button className="notification-dismiss" onClick={dismiss} title="Hide" aria-label="Hide">
+          <X size={13} />
+        </button>
+      )}
     </div>
   );
 }
@@ -980,6 +1208,7 @@ function ThreadCard({
   thread,
   focused,
   agentOptions,
+  agentJobs,
   actorNameById,
   askAgent,
   focus,
@@ -989,6 +1218,7 @@ function ThreadCard({
   thread: Thread;
   focused: boolean;
   agentOptions: AgentOption[];
+  agentJobs: AgentJob[];
   actorNameById: Map<string, string>;
   askAgent: (thread: Thread, agent: AgentOption) => void;
   focus: () => void;
@@ -1004,6 +1234,7 @@ function ThreadCard({
       .map((item) => agentOptions.find((agent) => item.body.includes(agent.name))?.name)
       .filter((name): name is string => Boolean(name))
   );
+  const latestJobByProvider = latestAgentJobByProvider(agentJobs);
   return (
     <section className={focused ? "focused thread-card" : "thread-card"} onClick={focus}>
       <div className="comment-head">
@@ -1017,20 +1248,40 @@ function ThreadCard({
       {thread.anchor.selectedText && <blockquote>{thread.anchor.selectedText}</blockquote>}
       <p className="request-body">{requestItem?.body}</p>
       <div className="agent-actions">
-        {agentOptions.map((agent) => (
-          <button
-            key={agent.id}
-            className="agent-button"
-            onClick={(event) => {
-              event.stopPropagation();
-              askAgent(thread, agent);
-            }}
-          >
-            <Sparkles size={14} />
-            <span>{requestedAgentNames.has(agent.name) ? `Asked ${agent.name}` : agent.name}</span>
-          </button>
-        ))}
+        {agentOptions.map((agent) => {
+          const latestJob = latestJobByProvider.get(agent.id);
+          const jobActive = latestJob ? isAgentJobActive(latestJob.status) : false;
+          return (
+            <button
+              key={agent.id}
+              className="agent-button"
+              disabled={jobActive}
+              title={agent.enabled ? `Ask ${agent.name}` : `${agent.name} is disabled in Settings`}
+              onClick={(event) => {
+                event.stopPropagation();
+                askAgent(thread, agent);
+              }}
+            >
+              {jobActive ? <Loader2 size={14} className="spin-icon" /> : <Sparkles size={14} />}
+              <span>{agentButtonLabel(agent, latestJob, requestedAgentNames.has(agent.name))}</span>
+            </button>
+          );
+        })}
       </div>
+      {agentJobs.length > 0 && (
+        <div className="agent-job-list">
+          {agentJobs.slice(0, 3).map((job) => (
+            <div key={job.id} className={`agent-job-row agent-job-${job.status}`}>
+              {isAgentJobActive(job.status) ? <Loader2 size={13} className="spin-icon" /> : agentJobIcon(job.status)}
+              <div>
+                <strong>{job.providerName}</strong>
+                <span>{agentJobStatusText(job)}</span>
+              </div>
+              <small>{formatTime(job.completedAt ?? job.startedAt ?? job.createdAt)}</small>
+            </div>
+          ))}
+        </div>
+      )}
       {proposalItems.length > 0 && (
         <div className="proposal-list">
           {proposalItems.map((item) => (
@@ -1083,6 +1334,7 @@ function SettingsPanel({
   settings,
   hasNotionToken,
   exportBook,
+  updateSettings,
   updateNotion,
   testNotion,
   publishActiveDocument,
@@ -1092,6 +1344,7 @@ function SettingsPanel({
   settings: SettingsState;
   hasNotionToken: boolean;
   exportBook: (format: "pdf" | "docx" | "epub") => void;
+  updateSettings: (settings: SettingsState) => void;
   updateNotion: (input: { enabled: boolean; parentPageId: string; token?: string }) => void;
   testNotion: () => void;
   publishActiveDocument: () => void;
@@ -1101,11 +1354,27 @@ function SettingsPanel({
   const [enabled, setEnabled] = React.useState(notion.enabled);
   const [parentPageId, setParentPageId] = React.useState(notion.parentPageId);
   const [token, setToken] = React.useState("");
+  const [aiProviders, setAiProviders] = React.useState(settings.aiProviders);
 
   React.useEffect(() => {
     setEnabled(notion.enabled);
     setParentPageId(notion.parentPageId);
   }, [notion.enabled, notion.parentPageId]);
+
+  React.useEffect(() => {
+    setAiProviders(settings.aiProviders);
+  }, [settings.aiProviders]);
+
+  function updateAiProvider(id: string, patch: Partial<SettingsState["aiProviders"][string]>) {
+    setAiProviders((current) => ({
+      ...current,
+      [id]: {
+        ...current[id],
+        ...patch,
+        permissions: current[id]?.permissions ?? ["comment", "propose"]
+      }
+    }));
+  }
 
   return (
     <section className="settings-panel">
@@ -1119,11 +1388,35 @@ function SettingsPanel({
       </div>
       <div>
         <h2>AI Providers</h2>
-        {Object.entries(settings.aiProviders).map(([name, config]) => (
-          <p key={name}>
-            <strong>{name}</strong> · {config.enabled ? "enabled" : "disabled"} · {config.command} {config.args}
-          </p>
-        ))}
+        <div className="ai-provider-list">
+          {Object.entries(aiProviders).map(([name, config]) => (
+            <div key={name} className="ai-provider-card">
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={config.enabled}
+                  onChange={(event) => updateAiProvider(name, { enabled: event.target.checked })}
+                />
+                <strong>{formatProviderName(name)}</strong>
+              </label>
+              <label>
+                Command
+                <input value={config.command} onChange={(event) => updateAiProvider(name, { command: event.target.value })} />
+              </label>
+              <label>
+                Args
+                <input
+                  value={config.args}
+                  onChange={(event) => updateAiProvider(name, { args: event.target.value })}
+                  placeholder="exec {prompt}"
+                />
+              </label>
+            </div>
+          ))}
+        </div>
+        <button className="secondary" onClick={() => updateSettings({ ...settings, aiProviders })}>
+          <Terminal size={15} /> Save AI providers
+        </button>
       </div>
       <div className="integration-panel">
         <h2>Notion</h2>
@@ -1320,6 +1613,44 @@ function initials(name: string) {
   return letters || "?";
 }
 
+function latestAgentJobByProvider(jobs: AgentJob[]) {
+  const map = new Map<string, AgentJob>();
+  for (const job of sortAgentJobs(jobs)) {
+    if (!map.has(job.provider)) map.set(job.provider, job);
+  }
+  return map;
+}
+
+function sortAgentJobs(jobs: AgentJob[]) {
+  return jobs.slice().sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+}
+
+function isAgentJobActive(status: AgentJobStatus) {
+  return status === "queued" || status === "running";
+}
+
+function agentButtonLabel(agent: AgentOption, job: AgentJob | undefined, alreadyAsked: boolean) {
+  if (!job) return alreadyAsked ? `Asked ${agent.name}` : agent.name;
+  if (job.status === "queued") return `${agent.name} queued`;
+  if (job.status === "running") return `${agent.name} running`;
+  if (job.status === "failed") return `Retry ${agent.name}`;
+  return `Asked ${agent.name}`;
+}
+
+function agentJobIcon(status: AgentJobStatus) {
+  if (status === "completed") return <CheckCircle2 size={13} />;
+  if (status === "failed") return <XCircle size={13} />;
+  return <Clock size={13} />;
+}
+
+function agentJobStatusText(job: AgentJob) {
+  if (job.status === "queued") return "Waiting in queue";
+  if (job.status === "running") return `Running CLI request (${Math.round(job.progress)}%)`;
+  if (job.status === "completed") return job.proposalId ? "Proposal ready" : "Completed";
+  if (job.status === "failed") return job.error ? `Failed: ${job.error}` : "Failed";
+  return "Cancelled";
+}
+
 function formatTime(value: string) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
@@ -1329,6 +1660,19 @@ function formatTime(value: string) {
     hour: "2-digit",
     minute: "2-digit"
   });
+}
+
+function formatRelativeTime(value: string) {
+  const time = new Date(value).getTime();
+  if (Number.isNaN(time)) return "";
+  const diff = Math.max(0, Date.now() - time);
+  const minutes = Math.floor(diff / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
 }
 
 function formatOperation(operation: Operation) {

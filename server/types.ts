@@ -10,6 +10,7 @@ export type ThreadStatus =
   | "stale";
 export type ThreadItemType = "comment" | "question" | "ai_request" | "proposal" | "decision";
 export type AnchorType = "selection" | "block" | "document" | "proposal";
+export type AgentJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 export type ProposalOperation =
   | "replace_selection"
   | "insert_after_selection"
@@ -90,10 +91,7 @@ export interface BookSettings {
   parts?: BookPart[];
   documents: DocumentMeta[];
   actors: Actor[];
-  aiProviders: {
-    codexCli?: AiProviderConfig;
-    claudeCode?: AiProviderConfig;
-  };
+  aiProviders: Record<string, AiProviderConfig>;
   notion?: NotionSettings;
   currentActorId: string;
 }
@@ -124,11 +122,31 @@ export interface BookState {
   documents: Array<DocumentMeta & { content: string; hash: string }>;
   threads: Thread[];
   versions: DocumentVersion[];
+  agentJobs: AgentJob[];
   integrations: {
     notion: {
       hasToken: boolean;
     };
   };
+}
+
+export interface AgentJob {
+  id: string;
+  provider: string;
+  providerName: string;
+  threadId: string;
+  documentPath: string;
+  instruction: string;
+  selectedText?: string;
+  status: AgentJobStatus;
+  progress: number;
+  createdAt: string;
+  startedAt?: string;
+  completedAt?: string;
+  error?: string;
+  result?: string;
+  proposalId?: string;
+  command?: string;
 }
 
 export interface EventRecord {

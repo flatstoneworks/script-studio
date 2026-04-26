@@ -1,11 +1,12 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import matter from "gray-matter";
 import { nanoid } from "nanoid";
 import type {
+  AgentJob,
   Actor,
   Anchor,
   BookSettings,
@@ -29,12 +30,16 @@ const SETTINGS_FILE = path.join(BOOKTOOL_DIR, "settings.json");
 const INDEX_DIR = path.join(BOOKTOOL_DIR, "indexes");
 const THREADS_FILE = path.join(INDEX_DIR, "threads.json");
 const VERSIONS_FILE = path.join(INDEX_DIR, "versions.json");
+const AGENT_JOBS_FILE = path.join(INDEX_DIR, "agent-jobs.json");
 const LOCAL_SETTINGS_FILE = path.join(BOOKTOOL_DIR, "local-settings.json");
 const BOOKTOOL_GITIGNORE = path.join(BOOKTOOL_DIR, ".gitignore");
 const NOTION_VERSION = "2026-03-11";
+const AGENT_JOB_TIMEOUT_MS = 15 * 60 * 1000;
+const MAX_AGENT_OUTPUT_CHARS = 80_000;
 
 export class BookService {
   private repoPath: string | null = null;
+  private agentQueueRunning = new Set<string>();
 
   async createRepo(repoPath: string, title = "Untitled Book") {
     await fs.mkdir(repoPath, { recursive: true });
@@ -53,10 +58,7 @@ export class BookService {
       parts: [{ id: "part-1", title: "Part 1", order: 0, collapsed: false }],
       documents: [{ path: "summary.md", title: "Summary", type: "summary", order: 0 }],
       actors: [ownerActor()],
-      aiProviders: {
-        codexCli: { enabled: false, command: "codex", args: "", permissions: ["comment", "propose"] },
-        claudeCode: { enabled: false, command: "claude", args: "", permissions: ["comment", "propose"] }
-      },
+      aiProviders: defaultAiProviders(),
       notion: defaultNotionSettings(),
       currentActorId: "human-owner"
     };
@@ -64,6 +66,7 @@ export class BookService {
     await writeJson(path.join(repoPath, SETTINGS_FILE), settings);
     await writeJson(path.join(repoPath, THREADS_FILE), []);
     await writeJson(path.join(repoPath, VERSIONS_FILE), []);
+    await writeJson(path.join(repoPath, AGENT_JOBS_FILE), []);
     await this.appendEvent(repoPath, "repo_created", settings.currentActorId, { title });
     await this.commit(repoPath, "Create Script Studio book repo");
     this.repoPath = repoPath;
@@ -77,6 +80,8 @@ export class BookService {
     this.repoPath = repoPath;
     await this.ensureLocalIgnore(repoPath);
     await this.refreshDocumentsFromDisk();
+    await this.recoverInterruptedAgentJobs(repoPath);
+    void this.processAgentQueue(repoPath);
     return this.getState();
   }
 
@@ -98,6 +103,7 @@ export class BookService {
       documents,
       threads: await this.readThreads(),
       versions: await this.readVersions(),
+      agentJobs: await this.readAgentJobs(),
       integrations: {
         notion: {
           hasToken: Boolean((await this.readLocalSettings()).notion?.token)
@@ -230,6 +236,59 @@ export class BookService {
     await this.writeThreads(threads);
     await this.appendEvent(repoPath, "thread_item_added", settings.currentActorId, { threadId });
     await this.commit(repoPath, `Add thread item ${threadId}`);
+    return this.getState();
+  }
+
+  async enqueueAgentRequest(input: {
+    threadId: string;
+    documentPath: string;
+    selectedText?: string;
+    instruction: string;
+    provider: string;
+  }) {
+    const repoPath = this.requireRepo();
+    const settings = await this.readSettings();
+    const providerConfig = settings.aiProviders[input.provider];
+    if (!providerConfig) throw new Error("Agent provider is not configured.");
+
+    const threads = await this.readThreads();
+    const thread = findThread(threads, input.threadId);
+    const now = new Date().toISOString();
+    const job: AgentJob = {
+      id: nanoid(),
+      provider: input.provider,
+      providerName: formatProviderName(input.provider),
+      threadId: input.threadId,
+      documentPath: input.documentPath,
+      selectedText: input.selectedText,
+      instruction: input.instruction,
+      status: "queued",
+      progress: 0,
+      createdAt: now,
+      command: `${providerConfig.command} ${providerConfig.args}`.trim()
+    };
+
+    thread.items.push({
+      id: nanoid(),
+      type: "ai_request",
+      actorId: settings.currentActorId,
+      body: `Queued ${job.providerName} for this request.${input.instruction ? `\n\nRequest: ${input.instruction}` : ""}`,
+      createdAt: now
+    });
+    thread.status = thread.status === "open" ? "in_discussion" : thread.status;
+    thread.updatedAt = now;
+
+    const jobs = await this.readAgentJobs();
+    jobs.unshift(job);
+    await this.writeThreads(threads);
+    await this.writeAgentJobs(jobs);
+    await this.appendEvent(repoPath, "agent_request_queued", settings.currentActorId, {
+      jobId: job.id,
+      threadId: input.threadId,
+      provider: input.provider
+    });
+    await this.commit(repoPath, `Queue agent request ${job.id}`);
+    void this.processAgentQueue(repoPath);
     return this.getState();
   }
 
@@ -386,6 +445,123 @@ export class BookService {
     return { path: outPath };
   }
 
+  private async processAgentQueue(repoPath: string) {
+    if (this.agentQueueRunning.has(repoPath)) return;
+    this.agentQueueRunning.add(repoPath);
+    try {
+      while (true) {
+        const jobs = await this.readAgentJobsAt(repoPath);
+        const nextJob = jobs
+          .filter((job) => job.status === "queued")
+          .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())[0];
+        if (!nextJob) return;
+        await this.runAgentJob(repoPath, nextJob.id);
+      }
+    } finally {
+      this.agentQueueRunning.delete(repoPath);
+    }
+  }
+
+  private async recoverInterruptedAgentJobs(repoPath: string) {
+    const jobs = await this.readAgentJobsAt(repoPath);
+    let changed = false;
+    for (const job of jobs) {
+      if (job.status !== "running") continue;
+      job.status = "failed";
+      job.progress = 100;
+      job.completedAt = new Date().toISOString();
+      job.error = "Agent run was interrupted before completion.";
+      changed = true;
+    }
+    if (changed) {
+      await this.writeAgentJobsAt(repoPath, jobs);
+      await this.appendEvent(repoPath, "agent_jobs_recovered", "system", {});
+      await this.commit(repoPath, "Recover interrupted agent jobs");
+    }
+  }
+
+  private async runAgentJob(repoPath: string, jobId: string) {
+    let jobs = await this.readAgentJobsAt(repoPath);
+    const job = findAgentJob(jobs, jobId);
+    const settings = await this.readSettingsAt(repoPath);
+    const providerConfig = settings.aiProviders[job.provider];
+    const now = new Date().toISOString();
+
+    Object.assign(job, { status: "running", progress: 12, startedAt: now, error: undefined });
+    await this.writeAgentJobsAt(repoPath, jobs);
+
+    try {
+      if (!providerConfig) throw new Error("Agent provider is not configured.");
+      if (!providerConfig.enabled) throw new Error(`${job.providerName} is disabled in Settings.`);
+      if (!providerConfig.command.trim()) throw new Error(`${job.providerName} has no CLI command configured.`);
+
+      const document = await fs.readFile(path.join(repoPath, job.documentPath), "utf8");
+      const prompt = buildAgentPrompt({ settings, job, document });
+      const output = await runProviderCommand(repoPath, providerConfig, prompt, {
+        jobId: job.id,
+        threadId: job.threadId,
+        documentPath: job.documentPath,
+        selectedText: job.selectedText ?? "",
+        instruction: job.instruction
+      });
+      const trimmedOutput = output.trim();
+      if (!trimmedOutput) throw new Error(`${job.providerName} returned an empty response.`);
+
+      const proposal = parseAgentProposal(trimmedOutput, job.selectedText);
+      const proposalId = proposal.id;
+      const completedAt = new Date().toISOString();
+
+      const threads = await this.readThreadsAt(repoPath);
+      const thread = findThread(threads, job.threadId);
+      thread.items.push({
+        id: nanoid(),
+        type: "proposal",
+        actorId: job.provider,
+        body: proposal.rationale || `${job.providerName} proposed an edit.`,
+        proposal,
+        createdAt: completedAt
+      });
+      thread.status = "in_discussion";
+      thread.updatedAt = completedAt;
+      await this.writeThreadsAt(repoPath, threads);
+
+      jobs = await this.readAgentJobsAt(repoPath);
+      const completedJob = findAgentJob(jobs, jobId);
+      Object.assign(completedJob, {
+        status: "completed",
+        progress: 100,
+        completedAt,
+        result: trimmedOutput,
+        proposalId,
+        error: undefined
+      });
+      await this.writeAgentJobsAt(repoPath, jobs);
+      await this.appendEvent(repoPath, "agent_request_completed", job.provider, {
+        jobId,
+        threadId: job.threadId,
+        proposalId
+      });
+      await this.commit(repoPath, `Complete agent request ${jobId}`);
+    } catch (error) {
+      const failedAt = new Date().toISOString();
+      jobs = await this.readAgentJobsAt(repoPath);
+      const failedJob = findAgentJob(jobs, jobId);
+      Object.assign(failedJob, {
+        status: "failed",
+        progress: 100,
+        completedAt: failedAt,
+        error: errorMessage(error)
+      });
+      await this.writeAgentJobsAt(repoPath, jobs);
+      await this.appendEvent(repoPath, "agent_request_failed", job.provider, {
+        jobId,
+        threadId: job.threadId,
+        error: errorMessage(error)
+      });
+      await this.commit(repoPath, `Fail agent request ${jobId}`);
+    }
+  }
+
   private async refreshDocumentsFromDisk() {
     const repoPath = this.requireRepo();
     const settings = await this.readSettings();
@@ -410,9 +586,14 @@ export class BookService {
   }
 
   private async readSettings() {
-    const settings = await readJson<BookSettings>(path.join(this.requireRepo(), SETTINGS_FILE));
+    return this.readSettingsAt(this.requireRepo());
+  }
+
+  private async readSettingsAt(repoPath: string) {
+    const settings = await readJson<BookSettings>(path.join(repoPath, SETTINGS_FILE));
     settings.notion ??= defaultNotionSettings();
     settings.parts ??= [];
+    settings.aiProviders = { ...defaultAiProviders(), ...(settings.aiProviders ?? {}) };
     return settings;
   }
 
@@ -421,11 +602,19 @@ export class BookService {
   }
 
   private async readThreads() {
-    return readJson<Thread[]>(path.join(this.requireRepo(), THREADS_FILE), []);
+    return this.readThreadsAt(this.requireRepo());
+  }
+
+  private async readThreadsAt(repoPath: string) {
+    return readJson<Thread[]>(path.join(repoPath, THREADS_FILE), []);
   }
 
   private async writeThreads(threads: Thread[]) {
-    await writeJson(path.join(this.requireRepo(), THREADS_FILE), threads);
+    await this.writeThreadsAt(this.requireRepo(), threads);
+  }
+
+  private async writeThreadsAt(repoPath: string, threads: Thread[]) {
+    await writeJson(path.join(repoPath, THREADS_FILE), threads);
   }
 
   private async readVersions() {
@@ -434,6 +623,22 @@ export class BookService {
 
   private async writeVersions(versions: DocumentVersion[]) {
     await writeJson(path.join(this.requireRepo(), VERSIONS_FILE), versions);
+  }
+
+  private async readAgentJobs() {
+    return this.readAgentJobsAt(this.requireRepo());
+  }
+
+  private async readAgentJobsAt(repoPath: string) {
+    return readJson<AgentJob[]>(path.join(repoPath, AGENT_JOBS_FILE), []);
+  }
+
+  private async writeAgentJobs(jobs: AgentJob[]) {
+    await this.writeAgentJobsAt(this.requireRepo(), jobs);
+  }
+
+  private async writeAgentJobsAt(repoPath: string, jobs: AgentJob[]) {
+    await writeJson(path.join(repoPath, AGENT_JOBS_FILE), jobs);
   }
 
   private async readLocalSettings() {
@@ -498,6 +703,213 @@ export class BookService {
   }
 }
 
+function buildAgentPrompt({ settings, job, document }: { settings: BookSettings; job: AgentJob; document: string }) {
+  const documentContext = job.selectedText ? excerptAroundSelection(document, job.selectedText) : document.slice(0, 60_000);
+  return [
+    `You are ${job.providerName}, an editing agent working in Script Studio.`,
+    `Book: ${settings.title}`,
+    `Document: ${job.documentPath}`,
+    "",
+    "End-user request:",
+    job.instruction,
+    "",
+    job.selectedText
+      ? ["Selected manuscript text:", job.selectedText].join("\n")
+      : "No text selection was provided; consider the full document.",
+    "",
+    job.selectedText ? "Document context:" : "Full document:",
+    documentContext,
+    "",
+    "Return either JSON or plain text.",
+    "Preferred JSON shape:",
+    JSON.stringify(
+      {
+        operation: job.selectedText ? "replace_selection" : "replace_document",
+        replacement: "the edited manuscript text",
+        rationale: "short explanation"
+      },
+      null,
+      2
+    ),
+    "",
+    "If you return plain text, it will be used directly as the replacement."
+  ].join("\n");
+}
+
+function excerptAroundSelection(document: string, selectedText: string) {
+  const index = document.indexOf(selectedText);
+  if (index < 0) return document.slice(0, 12_000);
+  const padding = 4000;
+  const start = Math.max(0, index - padding);
+  const end = Math.min(document.length, index + selectedText.length + padding);
+  return `${start > 0 ? "[...]\n" : ""}${document.slice(start, end)}${end < document.length ? "\n[...]" : ""}`;
+}
+
+async function runProviderCommand(
+  cwd: string,
+  config: { command: string; args: string },
+  prompt: string,
+  context: Record<string, string>
+) {
+  const command = config.command.trim();
+  const { args } = buildCommandArgs(config.args, prompt, context);
+  return new Promise<string>((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd,
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timeout = setTimeout(() => {
+      settled = true;
+      child.kill("SIGTERM");
+      reject(new Error(`Agent command timed out after ${Math.round(AGENT_JOB_TIMEOUT_MS / 60000)} minutes.`));
+    }, AGENT_JOB_TIMEOUT_MS);
+
+    child.stdout.on("data", (chunk) => {
+      stdout = appendBounded(stdout, String(chunk));
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr = appendBounded(stderr, String(chunk));
+    });
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      reject(error);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (code === 0) {
+        resolve(stdout || stderr);
+      } else {
+        reject(new Error(stderr.trim() || stdout.trim() || `Agent command exited with code ${code ?? "unknown"}.`));
+      }
+    });
+  });
+}
+
+function buildCommandArgs(argsText: string, prompt: string, context: Record<string, string>) {
+  const tokens = splitCommandArgs(argsText);
+  const replacements: Record<string, string> = { ...context, prompt };
+  let usedPrompt = false;
+  const args = tokens.map((token) =>
+    token.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, key: string) => {
+      if (key === "prompt") usedPrompt = true;
+      return replacements[key] ?? match;
+    })
+  );
+  if (!usedPrompt) args.push(prompt);
+  return { args };
+}
+
+function splitCommandArgs(value: string) {
+  const args: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let escaping = false;
+  for (const char of value.trim()) {
+    if (escaping) {
+      current += char;
+      escaping = false;
+      continue;
+    }
+    if (char === "\\") {
+      escaping = true;
+      continue;
+    }
+    if (quote) {
+      if (char === quote) {
+        quote = null;
+      } else {
+        current += char;
+      }
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (/\s/.test(char)) {
+      if (current) {
+        args.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += char;
+  }
+  if (escaping) current += "\\";
+  if (current) args.push(current);
+  return args;
+}
+
+function appendBounded(current: string, next: string) {
+  const combined = current + next;
+  return combined.length > MAX_AGENT_OUTPUT_CHARS ? combined.slice(-MAX_AGENT_OUTPUT_CHARS) : combined;
+}
+
+function parseAgentProposal(output: string, selectedText?: string): Proposal {
+  const parsed = parseJsonObject(output);
+  const operation = proposalOperationFromValue(parsed?.operation, selectedText);
+  const replacement =
+    typeof parsed?.replacement === "string"
+      ? parsed.replacement
+      : typeof parsed?.text === "string"
+        ? parsed.text
+        : typeof parsed?.content === "string"
+          ? parsed.content
+          : output;
+  const rationale =
+    typeof parsed?.rationale === "string"
+      ? parsed.rationale
+      : typeof parsed?.reason === "string"
+        ? parsed.reason
+        : undefined;
+  return {
+    id: nanoid(),
+    operation,
+    replacement,
+    rationale
+  };
+}
+
+function parseJsonObject(value: string): Record<string, unknown> | null {
+  const trimmed = value.trim();
+  const candidates = [
+    trimmed,
+    trimmed.match(/```(?:json)?\s*([\s\S]*?)```/)?.[1]?.trim(),
+    trimmed.match(/\{[\s\S]*\}/)?.[0]?.trim()
+  ].filter((candidate): candidate is string => Boolean(candidate));
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    } catch {
+      // Keep trying less strict candidates.
+    }
+  }
+  return null;
+}
+
+function proposalOperationFromValue(value: unknown, selectedText?: string): Proposal["operation"] {
+  const allowed: Proposal["operation"][] = [
+    "replace_selection",
+    "insert_after_selection",
+    "delete_selection",
+    "replace_document"
+  ];
+  return typeof value === "string" && allowed.includes(value as Proposal["operation"])
+    ? (value as Proposal["operation"])
+    : selectedText
+      ? "replace_selection"
+      : "replace_document";
+}
+
 function applyProposal(current: string, anchor: Anchor, proposal: Proposal) {
   if (proposal.operation === "replace_document") return proposal.replacement ?? "";
   const selectedText = anchor.selectedText ?? "";
@@ -535,6 +947,12 @@ function findThread(threads: Thread[], threadId: string) {
   return thread;
 }
 
+function findAgentJob(jobs: AgentJob[], jobId: string) {
+  const job = jobs.find((candidate) => candidate.id === jobId);
+  if (!job) throw new Error("Agent job not found.");
+  return job;
+}
+
 function ownerActor(): Actor {
   return {
     id: "human-owner",
@@ -544,12 +962,32 @@ function ownerActor(): Actor {
   };
 }
 
+function defaultAiProviders() {
+  return {
+    codexCli: { enabled: false, command: "codex", args: "exec {prompt}", permissions: ["comment", "propose"] },
+    claudeCode: { enabled: false, command: "claude", args: "-p {prompt}", permissions: ["comment", "propose"] }
+  };
+}
+
+function formatProviderName(id: string) {
+  if (id === "codexCli") return "Codex";
+  if (id === "claudeCode") return "Claude";
+  return id
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/[-_]+/g, " ")
+    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
 function defaultNotionSettings(): NotionSettings {
   return {
     enabled: false,
     parentPageId: "",
     documentPageIds: {}
   };
+}
+
+function errorMessage(err: unknown) {
+  return err instanceof Error ? err.message : "Unknown error";
 }
 
 function normalizeNotionId(value: string) {

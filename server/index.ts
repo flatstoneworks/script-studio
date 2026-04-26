@@ -179,20 +179,20 @@ app.post("/api/notion/publish-book", asyncHandler(async (_req, res) => {
   res.json(await service.publishBookToNotion());
 }));
 
+app.get("/api/agent-jobs", asyncHandler(async (_req, res) => {
+  res.json({ jobs: (await service.getState()).agentJobs });
+}));
+
 app.post("/api/ai/request", asyncHandler(async (req, res) => {
   const body = z.object({
+    threadId: z.string().min(1),
     documentPath: z.string(),
     selectedText: z.string().optional(),
     instruction: z.string().min(1),
-    provider: z.enum(["codexCli", "claudeCode"])
+    provider: z.string().min(1)
   }).parse(req.body);
 
-  res.status(501).json({
-    state: "error",
-    message:
-      "AI CLI execution is intentionally stubbed in this scaffold. The request shape is validated and ready for provider wiring.",
-    request: body
-  });
+  res.json(await service.enqueueAgentRequest(body));
 }));
 
 app.post("/api/export/:format", asyncHandler(async (req, res) => {
@@ -205,8 +205,10 @@ app.use((err: unknown, _req: express.Request, res: express.Response, _next: expr
   res.status(400).json({ error: message });
 });
 
-app.listen(4317, "127.0.0.1", () => {
-  console.log("Script Studio API listening on http://127.0.0.1:4317");
+const port = Number(process.env.SCRIPT_STUDIO_API_PORT ?? process.env.PORT ?? 4317);
+
+app.listen(port, "127.0.0.1", () => {
+  console.log(`Script Studio API listening on http://127.0.0.1:${port}`);
 });
 
 function asyncHandler(handler: express.RequestHandler): express.RequestHandler {
