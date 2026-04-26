@@ -1,0 +1,30 @@
+[
+  {
+    "id": "c8LpCkO48YQ_Qpaq7X0Il",
+    "documentPath": "chapters/01-introduction.md",
+    "status": "open",
+    "anchor": {
+      "type": "selection",
+      "documentPath": "chapters/01-introduction.md",
+      "selectedText": "In July 2025, Amazon deployed its one millionth warehouse robot. That same month, a Chinese company began selling walking, talking humanoid robots for less than six thousand dollars. These two events signal the beginning of a transformation that will reshape work, power, and what it means to be human."
+    },
+    "items": [
+      {
+        "id": "z6BvloYLmnhiB-pGGPeUd",
+        "type": "comment",
+        "actorId": "human-owner",
+        "body": "Please find references about this\n",
+        "createdAt": "2026-04-26T17:04:35.733Z"
+      },
+      {
+        "id": "O19xPnrc8hYHu1zx3ddOW",
+        "type": "ai_request",
+        "actorId": "human-owner",
+        "body": "Ask Codex to propose an edit for this request.\n\nRequest: Please find references about this\n",
+        "createdAt": "2026-04-26T18:42:38.592Z"
+      }
+    ],
+    "createdAt": "2026-04-26T17:04:35.733Z",
+    "updatedAt": "2026-04-26T18:42:38.592Z"
+  }
+]

@@ -1,0 +1,329 @@
+{
+  "schemaVersion": 1,
+  "title": "Book: Humanoid robots",
+  "documents": [
+    {
+      "path": "chapters/01-introduction.md",
+      "title": "Introduction",
+      "type": "chapter",
+      "order": 0,
+      "partId": "part-i-they-are-coming"
+    },
+    {
+      "path": "chapters/02-the-shockwave.md",
+      "title": "The shockwave",
+      "type": "chapter",
+      "order": 1,
+      "partId": "part-i-they-are-coming"
+    },
+    {
+      "path": "chapters/03-why-the-human-form.md",
+      "title": "Why the human form?",
+      "type": "chapter",
+      "order": 2,
+      "partId": "part-i-they-are-coming"
+    },
+    {
+      "path": "chapters/04-why-now.md",
+      "title": "Why now?",
+      "type": "chapter",
+      "order": 3,
+      "partId": "part-i-they-are-coming"
+    },
+    {
+      "path": "chapters/05-they-are-coming-fast.md",
+      "title": "They are coming fast",
+      "type": "chapter",
+      "order": 4,
+      "partId": "part-i-they-are-coming"
+    },
+    {
+      "path": "chapters/06-why-we-need-them.md",
+      "title": "Why we need them?",
+      "type": "chapter",
+      "order": 5,
+      "partId": "part-i-they-are-coming"
+    },
+    {
+      "path": "chapters/07-a-multi-trillion-dollar-market.md",
+      "title": "A Multi-Trillion Dollar Market",
+      "type": "chapter",
+      "order": 6,
+      "partId": "part-ii-the-market"
+    },
+    {
+      "path": "chapters/08-tesla-s-exceptional-position.md",
+      "title": "Tesla’s exceptional position",
+      "type": "chapter",
+      "order": 7,
+      "partId": "part-ii-the-market"
+    },
+    {
+      "path": "chapters/09-a-market-too-big-for-a-single-company.md",
+      "title": "A market too big for a single company",
+      "type": "chapter",
+      "order": 8,
+      "partId": "part-ii-the-market"
+    },
+    {
+      "path": "chapters/10-how-you-ll-pay-for-your-robot.md",
+      "title": "How You'll Pay for Your Robot",
+      "type": "chapter",
+      "order": 9,
+      "partId": "part-ii-the-market"
+    },
+    {
+      "path": "chapters/11-china-is-accelerating.md",
+      "title": "China is accelerating",
+      "type": "chapter",
+      "order": 10,
+      "partId": "part-ii-the-market"
+    },
+    {
+      "path": "chapters/12-the-ecosystem-and-infrastructure.md",
+      "title": "The ecosystem and infrastructure",
+      "type": "chapter",
+      "order": 11,
+      "partId": "part-ii-the-market"
+    },
+    {
+      "path": "chapters/13-the-humanoid-network-operator.md",
+      "title": "The humanoid network operator",
+      "type": "chapter",
+      "order": 12,
+      "partId": "part-ii-the-market"
+    },
+    {
+      "path": "chapters/14-models-and-variants.md",
+      "title": "Models and variants",
+      "type": "chapter",
+      "order": 13,
+      "partId": "part-iii-how-do-they-work"
+    },
+    {
+      "path": "chapters/15-the-humanoid-body.md",
+      "title": "The humanoid body",
+      "type": "chapter",
+      "order": 14,
+      "partId": "part-iii-how-do-they-work"
+    },
+    {
+      "path": "chapters/16-the-humanoid-hand.md",
+      "title": "The humanoid hand",
+      "type": "chapter",
+      "order": 15,
+      "partId": "part-iii-how-do-they-work"
+    },
+    {
+      "path": "chapters/17-the-humanoid-brain.md",
+      "title": "The humanoid brain",
+      "type": "chapter",
+      "order": 16,
+      "partId": "part-iii-how-do-they-work"
+    },
+    {
+      "path": "chapters/18-data-and-teleoperation.md",
+      "title": "Data and Teleoperation",
+      "type": "chapter",
+      "order": 17,
+      "partId": "part-iii-how-do-they-work"
+    },
+    {
+      "path": "chapters/19-the-technology-that-changed-everything.md",
+      "title": "The Technology That Changed Everything",
+      "type": "chapter",
+      "order": 18,
+      "partId": "part-iv-the-grand-transformation"
+    },
+    {
+      "path": "chapters/20-work-labor-and-migration.md",
+      "title": "Work, Labor, and Migration",
+      "type": "chapter",
+      "order": 19,
+      "partId": "part-iv-the-grand-transformation"
+    },
+    {
+      "path": "chapters/21-entertainment-sport-and-spectacle.md",
+      "title": "Entertainment, Sport, and Spectacle",
+      "type": "chapter",
+      "order": 20,
+      "partId": "part-iv-the-grand-transformation"
+    },
+    {
+      "path": "chapters/22-home-and-care.md",
+      "title": "Home and Care",
+      "type": "chapter",
+      "order": 21,
+      "partId": "part-iv-the-grand-transformation"
+    },
+    {
+      "path": "chapters/23-relationships-intimacy-and-embodiment.md",
+      "title": "Relationships, Intimacy, and Embodiment",
+      "type": "chapter",
+      "order": 22,
+      "partId": "part-iv-the-grand-transformation"
+    },
+    {
+      "path": "chapters/24-defense-geopolitics-and-power.md",
+      "title": "Defense, Geopolitics, and Power",
+      "type": "chapter",
+      "order": 23,
+      "partId": "part-iv-the-grand-transformation"
+    },
+    {
+      "path": "chapters/25-finding-meaning-when-machines-surpass-us.md",
+      "title": "Finding Meaning When Machines Surpass Us",
+      "type": "chapter",
+      "order": 24,
+      "partId": "part-v-utopia-or-dystopia"
+    },
+    {
+      "path": "chapters/26-adoption-barriers-technology-trust-and-regulation.md",
+      "title": "Adoption Barriers: Technology, Trust, and Regulation",
+      "type": "chapter",
+      "order": 25,
+      "partId": "part-v-utopia-or-dystopia"
+    },
+    {
+      "path": "chapters/27-utopia-humans-being-humans-instead-of-machines.md",
+      "title": "Utopia : Humans being humans instead of machines",
+      "type": "chapter",
+      "order": 26,
+      "partId": "part-v-utopia-or-dystopia"
+    },
+    {
+      "path": "chapters/28-dystopia-the-surveillance-state.md",
+      "title": "Dystopia: The Surveillance State",
+      "type": "chapter",
+      "order": 27,
+      "partId": "part-v-utopia-or-dystopia"
+    },
+    {
+      "path": "chapters/29-the-choice-is-ours.md",
+      "title": "The choice is ours",
+      "type": "chapter",
+      "order": 28,
+      "partId": "part-v-utopia-or-dystopia"
+    },
+    {
+      "path": "chapters/30-apptronik-a-story.md",
+      "title": "Apptronik - A story",
+      "type": "chapter",
+      "order": 29,
+      "partId": "companies"
+    },
+    {
+      "path": "chapters/31-figure-ai-a-story.md",
+      "title": "Figure AI - A story",
+      "type": "chapter",
+      "order": 30,
+      "partId": "companies"
+    },
+    {
+      "path": "chapters/32-sanctuary-ai-a-story.md",
+      "title": "Sanctuary AI - A Story",
+      "type": "chapter",
+      "order": 31,
+      "partId": "companies"
+    },
+    {
+      "path": "chapters/33-glossary.md",
+      "title": "Glossary",
+      "type": "chapter",
+      "order": 32,
+      "partId": "appendix"
+    },
+    {
+      "path": "chapters/chapter-34.md",
+      "title": "Chapter 34",
+      "type": "chapter",
+      "order": 33,
+      "partId": "part-i-they-are-coming"
+    }
+  ],
+  "actors": [
+    {
+      "id": "human-owner",
+      "name": "Owner",
+      "type": "human",
+      "permissions": [
+        "comment",
+        "propose",
+        "accept",
+        "reject",
+        "manage_agents",
+        "manage_repo"
+      ]
+    }
+  ],
+  "aiProviders": {
+    "codexCli": {
+      "enabled": false,
+      "command": "codex",
+      "args": "",
+      "permissions": [
+        "comment",
+        "propose"
+      ]
+    },
+    "claudeCode": {
+      "enabled": false,
+      "command": "claude",
+      "args": "",
+      "permissions": [
+        "comment",
+        "propose"
+      ]
+    }
+  },
+  "notion": {
+    "enabled": false,
+    "parentPageId": "",
+    "documentPageIds": {}
+  },
+  "currentActorId": "human-owner",
+  "parts": [
+    {
+      "id": "part-i-they-are-coming",
+      "title": "Part I - They are coming",
+      "order": 0,
+      "collapsed": false
+    },
+    {
+      "id": "part-ii-the-market",
+      "title": "Part II - The market",
+      "order": 1,
+      "collapsed": false
+    },
+    {
+      "id": "part-iii-how-do-they-work",
+      "title": "Part III - How do they work",
+      "order": 2,
+      "collapsed": true
+    },
+    {
+      "id": "part-iv-the-grand-transformation",
+      "title": "Part IV: The grand transformation",
+      "order": 3,
+      "collapsed": true
+    },
+    {
+      "id": "part-v-utopia-or-dystopia",
+      "title": "Part V: Are we heading towards a utopia or dystopia",
+      "order": 4,
+      "collapsed": true
+    },
+    {
+      "id": "companies",
+      "title": "Companies",
+      "order": 5,
+      "collapsed": true
+    },
+    {
+      "id": "appendix",
+      "title": "Appendix",
+      "order": 6,
+      "collapsed": true
+    }
+  ]
+}
