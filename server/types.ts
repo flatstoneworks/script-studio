@@ -1,0 +1,131 @@
+export type DocumentType = "summary" | "chapter" | "note";
+export type ActorType = "human" | "ai";
+export type ThreadStatus =
+  | "open"
+  | "in_discussion"
+  | "accepted"
+  | "rejected"
+  | "resolved"
+  | "superseded"
+  | "stale";
+export type ThreadItemType = "comment" | "question" | "ai_request" | "proposal" | "decision";
+export type AnchorType = "selection" | "block" | "document" | "proposal";
+export type ProposalOperation =
+  | "replace_selection"
+  | "insert_after_selection"
+  | "delete_selection"
+  | "replace_document";
+
+export interface Actor {
+  id: string;
+  name: string;
+  type: ActorType;
+  permissions: string[];
+}
+
+export interface DocumentMeta {
+  path: string;
+  title: string;
+  type: DocumentType;
+  order: number;
+}
+
+export interface Anchor {
+  type: AnchorType;
+  documentPath: string;
+  selectedText?: string;
+  start?: number;
+  end?: number;
+  blockIndex?: number;
+  proposalId?: string;
+}
+
+export interface Proposal {
+  id: string;
+  operation: ProposalOperation;
+  replacement?: string;
+  rationale?: string;
+}
+
+export interface ThreadItem {
+  id: string;
+  type: ThreadItemType;
+  actorId: string;
+  body: string;
+  createdAt: string;
+  proposal?: Proposal;
+}
+
+export interface Thread {
+  id: string;
+  documentPath: string;
+  status: ThreadStatus;
+  anchor: Anchor;
+  items: ThreadItem[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DocumentVersion {
+  id: string;
+  commitHash: string;
+  documentPath: string;
+  contentHash: string;
+  actorId: string;
+  proposalId?: string;
+  createdAt: string;
+}
+
+export interface BookSettings {
+  schemaVersion: 1;
+  title: string;
+  documents: DocumentMeta[];
+  actors: Actor[];
+  aiProviders: {
+    codexCli?: AiProviderConfig;
+    claudeCode?: AiProviderConfig;
+  };
+  notion?: NotionSettings;
+  currentActorId: string;
+}
+
+export interface NotionSettings {
+  enabled: boolean;
+  parentPageId: string;
+  documentPageIds: Record<string, string>;
+  bookPageId?: string;
+}
+
+export interface LocalSettings {
+  notion?: {
+    token?: string;
+  };
+}
+
+export interface AiProviderConfig {
+  enabled: boolean;
+  command: string;
+  args: string;
+  permissions: string[];
+}
+
+export interface BookState {
+  repoPath: string;
+  settings: BookSettings;
+  documents: Array<DocumentMeta & { content: string; hash: string }>;
+  threads: Thread[];
+  versions: DocumentVersion[];
+  integrations: {
+    notion: {
+      hasToken: boolean;
+    };
+  };
+}
+
+export interface EventRecord {
+  id: string;
+  type: string;
+  actorId: string;
+  createdAt: string;
+  payload: Record<string, unknown>;
+}
