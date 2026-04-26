@@ -3,11 +3,17 @@ import { createRoot } from "react-dom/client";
 import { marked } from "marked";
 import {
   BookOpen,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Cloud,
+  FileText,
   FilePlus,
+  Folder,
+  FolderPlus,
+  FolderOpen,
   History,
+  Library,
   MessageSquarePlus,
   Moon,
   PanelLeftClose,
@@ -29,8 +35,16 @@ interface DocumentMeta {
   title: string;
   type: DocumentType;
   order: number;
+  partId?: string;
   content: string;
   hash: string;
+}
+
+interface BookPart {
+  id: string;
+  title: string;
+  order: number;
+  collapsed?: boolean;
 }
 
 interface Anchor {
@@ -86,6 +100,7 @@ interface SettingsState {
     documentPageIds: Record<string, string>;
     bookPageId?: string;
   };
+  parts?: BookPart[];
   documents: Array<Omit<DocumentMeta, "content" | "hash">>;
   schemaVersion: 1;
 }
@@ -103,6 +118,29 @@ interface BookState {
   };
 }
 
+interface DirectoryListing {
+  path: string;
+  parentPath: string | null;
+  directories: Array<{ name: string; path: string }>;
+  isScriptStudioRepo: boolean;
+}
+
+interface PickedFolder {
+  path: string;
+}
+
+interface AgentOption {
+  id: string;
+  name: string;
+  enabled: boolean;
+}
+
+interface DocumentHighlight {
+  id: string;
+  text: string;
+  active: boolean;
+}
+
 const api = {
   async request<T>(url: string, init?: RequestInit): Promise<T> {
     const response = await fetch(url, {
@@ -117,6 +155,10 @@ const api = {
 
 const DEFAULT_REPO_PATH = "/tmp/script-studio-book";
 const DEFAULT_BOOK_TITLE = "New Manuscript";
+const RECENT_REPOS_KEY = "script-studio.recentRepos";
+const REPO_SLUGS_KEY = "script-studio.repoSlugs";
+const SIDEBAR_WIDTHS_KEY = "script-studio.sidebarWidths";
+const READER_FONT_SIZE_KEY = "script-studio.readerFontSize";
 
 function App() {
   const [state, setState] = React.useState<BookState | null>(null);
@@ -128,26 +170,104 @@ function App() {
   const [selectedText, setSelectedText] = React.useState("");
   const [leftOpen, setLeftOpen] = React.useState(true);
   const [rightOpen, setRightOpen] = React.useState(true);
-  const [showHidden, setShowHidden] = React.useState(false);
   const [theme, setTheme] = React.useState<"dark" | "light">("dark");
-  const [composer, setComposer] = React.useState<"comment" | "proposal" | "ai">("comment");
   const [body, setBody] = React.useState("");
-  const [replacement, setReplacement] = React.useState("");
-  const [operation, setOperation] = React.useState<Operation>("replace_selection");
+  const [focusedThreadId, setFocusedThreadId] = React.useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
-  const [newDoc, setNewDoc] = React.useState({ path: "chapter-1.md", title: "Chapter 1", type: "chapter" as DocumentType });
+  const [repoSwitcherOpen, setRepoSwitcherOpen] = React.useState(false);
+  const [folderPickerOpen, setFolderPickerOpen] = React.useState(false);
+  const [pickerPath, setPickerPath] = React.useState(DEFAULT_REPO_PATH);
+  const [pickerListing, setPickerListing] = React.useState<DirectoryListing | null>(null);
+  const [switchRepoPath, setSwitchRepoPath] = React.useState(DEFAULT_REPO_PATH);
+  const [recentRepos, setRecentRepos] = React.useState<string[]>(() => readRecentRepos());
+  const [sidebarWidths, setSidebarWidths] = React.useState(() => readSidebarWidths());
+  const [resizingSidebar, setResizingSidebar] = React.useState<"left" | "right" | null>(null);
+  const [readerFontSize, setReaderFontSize] = React.useState(() => readReaderFontSize());
+  const [readerAtTop, setReaderAtTop] = React.useState(true);
+  const [hoveredDocument, setHoveredDocument] = React.useState<{ doc: DocumentMeta; top: number; left: number } | null>(null);
 
   React.useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    document.documentElement.classList.toggle("dark", theme === "dark");
   }, [theme]);
+
+  React.useEffect(() => {
+    if (!resizingSidebar) return;
+    document.body.classList.add("is-resizing-sidebar");
+    function onPointerMove(event: PointerEvent) {
+      setSidebarWidths((current) => {
+        const next =
+          resizingSidebar === "left"
+            ? { ...current, left: clamp(event.clientX, 220, 440) }
+            : { ...current, right: clamp(window.innerWidth - event.clientX, 280, 560) };
+        localStorage.setItem(SIDEBAR_WIDTHS_KEY, JSON.stringify(next));
+        return next;
+      });
+    }
+    function onPointerUp() {
+      setResizingSidebar(null);
+      document.body.classList.remove("is-resizing-sidebar");
+    }
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp, { once: true });
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      document.body.classList.remove("is-resizing-sidebar");
+    };
+  }, [resizingSidebar]);
+
+  React.useEffect(() => {
+    const slug = readCurrentRepoSlug();
+    if (!slug) {
+      void api
+        .request<BookState>("/api/state")
+        .then((nextState) => {
+          if (nextState.documents.length > 0) {
+            void load(nextState);
+          }
+        })
+        .catch(() => {
+          // No repo is open yet; keep the welcome screen.
+        });
+      return;
+    }
+    const path = readRepoSlugMap()[slug];
+    if (!path) {
+      setError(`No local repo is known for /script/${slug}. Open it once to link this URL.`);
+      return;
+    }
+    void openRepoAt(path, { updateUrl: false });
+  }, []);
 
   const activeDoc = state?.documents.find((doc) => doc.path === activePath) ?? state?.documents[0];
   const visibleThreads =
     state?.threads.filter((thread) => {
       const matchesDoc = activeDoc ? thread.documentPath === activeDoc.path : true;
       const isHidden = ["accepted", "rejected", "resolved", "superseded"].includes(thread.status);
-      return matchesDoc && (showHidden || !isHidden);
+      return matchesDoc && !isHidden;
     }) ?? [];
+
+  React.useEffect(() => {
+    if (focusedThreadId && !visibleThreads.some((thread) => thread.id === focusedThreadId)) {
+      setFocusedThreadId(null);
+    }
+  }, [focusedThreadId, visibleThreads]);
+
+  const agentOptions = React.useMemo(() => buildAgentOptions(state?.settings), [state?.settings]);
+  const actorNameById = React.useMemo(() => {
+    return new Map((state?.settings.actors ?? []).map((actor) => [actor.id, actor.name]));
+  }, [state?.settings.actors]);
+  const documentHtml = React.useMemo(() => {
+    const highlights: DocumentHighlight[] = visibleThreads
+      .filter((thread) => thread.anchor.type === "selection" && thread.anchor.selectedText)
+      .map((thread) => ({
+        id: thread.id,
+        text: thread.anchor.selectedText ?? "",
+        active: thread.id === focusedThreadId
+      }));
+    return renderDocumentHtml(activeDoc?.content ?? "", highlights);
+  }, [activeDoc?.content, focusedThreadId, visibleThreads]);
 
   const searchResults = React.useMemo(() => {
     if (!state || !query.trim()) return [];
@@ -157,9 +277,29 @@ function App() {
     );
   }, [state, query]);
 
+  const sidebarGroups = React.useMemo(() => {
+    if (!state) return { summaries: [], parts: [], unpartedChapters: [], notes: [] };
+    const summaries = state.documents.filter((doc) => doc.type === "summary");
+    const notes = state.documents.filter((doc) => doc.type === "note");
+    const chapters = state.documents.filter((doc) => doc.type === "chapter");
+    const parts = (state.settings.parts ?? [])
+      .slice()
+      .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title))
+      .map((part) => ({
+        ...part,
+        chapters: chapters.filter((doc) => doc.partId === part.id).sort((a, b) => a.order - b.order)
+      }));
+    const knownPartIds = new Set(parts.map((part) => part.id));
+    const unpartedChapters = chapters.filter((doc) => !doc.partId || !knownPartIds.has(doc.partId)).sort((a, b) => a.order - b.order);
+    return { summaries, parts, unpartedChapters, notes };
+  }, [state]);
+
   async function load(nextState: BookState) {
     setState(nextState);
     setActivePath((current) => current || nextState.documents[0]?.path || "");
+    setRepoPath(nextState.repoPath);
+    setSwitchRepoPath(nextState.repoPath);
+    rememberRepo(nextState.repoPath, setRecentRepos);
     setError("");
   }
 
@@ -169,25 +309,99 @@ function App() {
     setRepoPath(resolvedRepoPath);
     setTitle(resolvedTitle);
     try {
-      await load(
-        await api.request<BookState>("/api/repos/create", {
+      const nextState = await api.request<BookState>("/api/repos/create", {
           method: "POST",
           body: JSON.stringify({ repoPath: resolvedRepoPath, title: resolvedTitle })
-        })
-      );
+      });
+      await load(nextState);
+      syncRepoUrl(nextState);
     } catch (err) {
       setError(errorMessage(err));
     }
   }
 
   async function openRepo() {
-    const resolvedRepoPath = repoPath.trim() || DEFAULT_REPO_PATH;
+    await pickAndOpenRepo();
+  }
+
+  async function openRepoAt(path: string, options: { updateUrl?: boolean } = {}) {
+    const resolvedRepoPath = path.trim() || DEFAULT_REPO_PATH;
     setRepoPath(resolvedRepoPath);
+    setSwitchRepoPath(resolvedRepoPath);
     try {
-      await load(
-        await api.request<BookState>("/api/repos/open", {
+      const nextState = await api.request<BookState>("/api/repos/open", {
           method: "POST",
           body: JSON.stringify({ repoPath: resolvedRepoPath })
+      });
+      await load(nextState);
+      if (options.updateUrl !== false) syncRepoUrl(nextState);
+      setRepoSwitcherOpen(false);
+      setFolderPickerOpen(false);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  async function openFolderPicker(startPath?: string) {
+    setFolderPickerOpen(true);
+    await listDirectory(startPath?.trim() || repoPath.trim() || DEFAULT_REPO_PATH, true);
+  }
+
+  async function pickAndOpenRepo() {
+    try {
+      const picked = await api.request<PickedFolder>("/api/filesystem/pick-folder", { method: "POST" });
+      await openRepoAt(picked.path);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  async function listDirectory(path: string, fallbackToHome = false) {
+    try {
+      const listing = await api.request<DirectoryListing>(`/api/filesystem/list?path=${encodeURIComponent(path)}`);
+      setPickerListing(listing);
+      setPickerPath(listing.path);
+      setError("");
+    } catch (err) {
+      if (fallbackToHome) {
+        try {
+          const home = await api.request<{ path: string }>("/api/filesystem/home");
+          const listing = await api.request<DirectoryListing>(`/api/filesystem/list?path=${encodeURIComponent(home.path)}`);
+          setPickerListing(listing);
+          setPickerPath(listing.path);
+          setError("");
+          return;
+        } catch (homeErr) {
+          setError(errorMessage(homeErr));
+          return;
+        }
+      }
+      setError(errorMessage(err));
+    }
+  }
+
+  async function addChapter() {
+    const newDoc = nextChapterDraft(state);
+    try {
+      const defaultPartId = state?.settings.parts?.[0]?.id;
+      const next = await api.request<BookState>("/api/documents", {
+        method: "POST",
+        body: JSON.stringify({ ...newDoc, partId: defaultPartId })
+      });
+      await load(next);
+      setActivePath(newDoc.path);
+      setSettingsOpen(false);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  async function addPart() {
+    try {
+      await load(
+        await api.request<BookState>("/api/parts", {
+          method: "POST",
+          body: JSON.stringify({ title: nextPartTitle(state) })
         })
       );
     } catch (err) {
@@ -195,26 +409,27 @@ function App() {
     }
   }
 
-  async function addDocument() {
+  async function togglePart(part: BookPart) {
     try {
-      const next = await api.request<BookState>("/api/documents", { method: "POST", body: JSON.stringify(newDoc) });
-      await load(next);
-      setActivePath(newDoc.path);
+      await load(
+        await api.request<BookState>(`/api/parts/${part.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ collapsed: !part.collapsed })
+        })
+      );
     } catch (err) {
       setError(errorMessage(err));
     }
   }
 
   async function submitThread() {
-    if (!activeDoc || !body.trim()) return;
-    const proposal =
-      composer === "proposal"
-        ? { id: crypto.randomUUID(), operation, replacement, rationale: body }
-        : undefined;
+    const requestBody = body.trim();
+    const anchorText = selectedText.trim();
+    if (!activeDoc || !requestBody || !anchorText) return;
     const anchor: Anchor = {
-      type: selectedText ? "selection" : "document",
+      type: "selection",
       documentPath: activeDoc.path,
-      selectedText: selectedText || undefined
+      selectedText: anchorText
     };
     try {
       const next = await api.request<BookState>("/api/threads", {
@@ -222,14 +437,40 @@ function App() {
         body: JSON.stringify({
           documentPath: activeDoc.path,
           anchor,
-          body,
-          itemType: composer === "ai" ? "ai_request" : proposal ? "proposal" : "comment",
-          proposal
+          body: requestBody,
+          itemType: "comment"
         })
       });
+      const createdThread =
+        next.threads.find(
+          (thread) =>
+            thread.documentPath === activeDoc.path &&
+            thread.anchor.selectedText === anchorText &&
+            thread.items[0]?.body === requestBody
+        ) ?? next.threads[0];
       await load(next);
+      setFocusedThreadId(createdThread?.id ?? null);
       setBody("");
-      setReplacement("");
+      setSelectedText("");
+      window.getSelection()?.removeAllRanges();
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  async function askAgent(thread: Thread, agent: AgentOption) {
+    const request = thread.items.find((item) => item.type === "comment" || item.type === "question") ?? thread.items[0];
+    try {
+      await load(
+        await api.request<BookState>(`/api/threads/${thread.id}/items`, {
+          method: "POST",
+          body: JSON.stringify({
+            type: "ai_request",
+            body: `Ask ${agent.name} to propose an edit for this request.${request?.body ? `\n\nRequest: ${request.body}` : ""}`
+          })
+        })
+      );
+      setFocusedThreadId(thread.id);
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -312,6 +553,48 @@ function App() {
     }
   }
 
+  function adjustReaderFontSize(delta: number) {
+    setReaderFontSize((current) => {
+      const next = clamp(current + delta, 16, 28);
+      localStorage.setItem(READER_FONT_SIZE_KEY, String(next));
+      return next;
+    });
+  }
+
+  function setActiveDocument(path: string) {
+    setActivePath(path);
+    setSettingsOpen(false);
+  }
+
+  function handleReaderScroll(event: React.UIEvent<HTMLElement>) {
+    const isAtTop = event.currentTarget.scrollTop <= 8;
+    setReaderAtTop((current) => (current === isAtTop ? current : isAtTop));
+  }
+
+  function captureSelection() {
+    const nextSelection = window.getSelection()?.toString().trim() ?? "";
+    if (!nextSelection) return;
+    setSelectedText(nextSelection);
+    setFocusedThreadId(null);
+  }
+
+  function focusThreadFromDocument(event: React.MouseEvent<HTMLElement>) {
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    const anchor = target?.closest<HTMLElement>("[data-thread-id]");
+    const threadId = anchor?.dataset.threadId;
+    if (threadId) setFocusedThreadId(threadId);
+  }
+
+  function showDocumentHover(doc: DocumentMeta, event: React.SyntheticEvent<HTMLElement>) {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const preferredLeft = rect.right + 8;
+    setHoveredDocument({
+      doc,
+      top: rect.top + rect.height / 2,
+      left: Math.min(preferredLeft, window.innerWidth - 320)
+    });
+  }
+
   if (!state) {
     return (
       <main className="welcome-shell">
@@ -337,9 +620,19 @@ function App() {
               <FilePlus size={16} /> Create
             </button>
             <button className="secondary" onClick={openRepo}>
-              <Upload size={16} /> Open
+              <FolderOpen size={16} /> Open
             </button>
           </div>
+          {folderPickerOpen && (
+            <FolderPicker
+              listing={pickerListing}
+              pickerPath={pickerPath}
+              setPickerPath={setPickerPath}
+              listDirectory={listDirectory}
+              openRepoAt={openRepoAt}
+              close={() => setFolderPickerOpen(false)}
+            />
+          )}
         </section>
       </main>
     );
@@ -347,68 +640,181 @@ function App() {
 
   return (
     <main className="app-shell">
-      <header className="topbar">
-        <button className="icon-button" onClick={() => setLeftOpen(!leftOpen)} title="Toggle documents">
-          {leftOpen ? <PanelLeftClose size={18} /> : <ChevronRight size={18} />}
-        </button>
-        <div className="search-box">
-          <Search size={17} />
-          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search manuscript" />
-          {searchResults.length > 0 && (
-            <div className="search-results">
-              {searchResults.map((doc) => (
-                <button key={doc.path} onClick={() => setActivePath(doc.path)}>
-                  <strong>{doc.title}</strong>
-                  <span>{doc.path}</span>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-        <div className="doc-heading">
-          <strong>{activeDoc?.title ?? "No document"}</strong>
-          <span>{activeDoc?.path}</span>
-        </div>
-        <VersionChip versions={state.versions} documentPath={activeDoc?.path} />
-        <button className="icon-button" onClick={() => setSettingsOpen(!settingsOpen)} title="Actor settings">
-          <Settings size={18} />
-        </button>
-        <button className="icon-button" onClick={() => setTheme(theme === "dark" ? "light" : "dark")} title="Toggle theme">
-          {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
-        </button>
-        <button className="icon-button" onClick={() => setRightOpen(!rightOpen)} title="Toggle threads">
-          {rightOpen ? <PanelRightClose size={18} /> : <ChevronLeft size={18} />}
-        </button>
-      </header>
-
-      <div className={`workspace ${leftOpen ? "" : "left-collapsed"} ${rightOpen ? "" : "right-collapsed"}`}>
+      <div
+        className={`workspace ${leftOpen ? "" : "left-collapsed"} ${rightOpen ? "" : "right-collapsed"}`}
+        style={{
+          "--left-sidebar-width": `${sidebarWidths.left}px`,
+          "--right-sidebar-width": `${sidebarWidths.right}px`
+        } as React.CSSProperties}
+      >
         <aside className="left-pane">
-          <div className="pane-title">Documents</div>
-          <div className="document-list">
-            {state.documents.map((doc) => (
-              <button key={doc.path} className={doc.path === activeDoc?.path ? "active" : ""} onClick={() => setActivePath(doc.path)}>
-                <span>{doc.title}</span>
-                <small>{doc.type} · {doc.path}</small>
+          <div className="sidebar-header">
+            <div className="repo-switcher sidebar-repo-switcher">
+              <button className="repo-button sidebar-repo-button" onClick={() => setRepoSwitcherOpen(!repoSwitcherOpen)} title="Switch book repo">
+                <BookOpen size={16} />
+                <span>{state.settings.title}</span>
+                <ChevronDown size={14} />
               </button>
-            ))}
+              {repoSwitcherOpen && (
+                <div className="repo-menu">
+                  <label>
+                    Book repo path
+                    <input value={switchRepoPath} onChange={(event) => setSwitchRepoPath(event.target.value)} placeholder={DEFAULT_REPO_PATH} />
+                  </label>
+                  <div className="button-row">
+                    <button onClick={pickAndOpenRepo}>
+                      <FolderOpen size={15} /> Browse
+                    </button>
+                    <button className="secondary" onClick={() => openRepoAt(switchRepoPath)}>
+                      <Upload size={15} /> Open path
+                    </button>
+                  </div>
+                  {recentRepos.length > 0 && (
+                    <div className="recent-repos">
+                      <small>Recent repos</small>
+                      {recentRepos.map((path) => (
+                        <button key={path} onClick={() => openRepoAt(path)}>
+                          {path}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+            <button className="sidebar-collapse-button" onClick={() => setLeftOpen(!leftOpen)} title="Toggle documents" aria-label="Toggle documents">
+              {leftOpen ? <PanelLeftClose size={16} /> : <ChevronRight size={16} />}
+            </button>
           </div>
-          <div className="add-document">
-            <input value={newDoc.title} onChange={(event) => setNewDoc({ ...newDoc, title: event.target.value })} />
-            <input value={newDoc.path} onChange={(event) => setNewDoc({ ...newDoc, path: event.target.value })} />
-            <select value={newDoc.type} onChange={(event) => setNewDoc({ ...newDoc, type: event.target.value as DocumentType })}>
-              <option value="chapter">chapter</option>
-              <option value="summary">summary</option>
-              <option value="note">note</option>
-            </select>
-            <button onClick={addDocument}>
-              <FilePlus size={15} /> Add
+          <div className="sidebar-top">
+            <button className="sidebar-primary-action" onClick={addChapter}>
+              <FilePlus size={17} />
+              <span>New chapter</span>
+            </button>
+            <div className="sidebar-search">
+              <Search size={17} />
+              <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search" />
+              {searchResults.length > 0 && (
+                <div className="search-results">
+                  {searchResults.map((doc) => (
+                    <button key={doc.path} onClick={() => setActiveDocument(doc.path)}>
+                      <strong>{doc.title}</strong>
+                      <span>{doc.path}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="sidebar-list-heading">
+              <span>Manuscript</span>
+              <button className="sidebar-icon-action" onClick={addPart} title="Add part" aria-label="Add part">
+                <FolderPlus size={17} />
+              </button>
+            </div>
+          </div>
+          <div className="document-list">
+            <DocumentGroup
+              title="Book"
+              documents={sidebarGroups.summaries}
+              activePath={activeDoc?.path}
+              setActivePath={setActiveDocument}
+              showDocumentHover={showDocumentHover}
+              hideDocumentHover={() => setHoveredDocument(null)}
+            />
+            {sidebarGroups.parts.map((part) => {
+              const partIsActive = part.chapters.some((doc) => doc.path === activeDoc?.path);
+              return (
+                <section className="part-group" key={part.id}>
+                  <button className={partIsActive ? "active part-heading" : "part-heading"} onClick={() => togglePart(part)}>
+                    <Folder size={17} />
+                    <span>{part.title}</span>
+                    <small>{part.chapters.length}</small>
+                    {part.collapsed ? <ChevronRight size={15} /> : <ChevronDown size={15} />}
+                  </button>
+                  {!part.collapsed && (
+                    <div className="part-documents">
+                      {part.chapters.map((doc) => (
+                        <DocumentButton
+                          key={doc.path}
+                          doc={doc}
+                          activePath={activeDoc?.path}
+                          setActivePath={setActiveDocument}
+                          showDocumentHover={showDocumentHover}
+                          hideDocumentHover={() => setHoveredDocument(null)}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </section>
+              );
+            })}
+            <DocumentGroup
+              title="Unparted"
+              documents={sidebarGroups.unpartedChapters}
+              activePath={activeDoc?.path}
+              setActivePath={setActiveDocument}
+              showDocumentHover={showDocumentHover}
+              hideDocumentHover={() => setHoveredDocument(null)}
+            />
+            <DocumentGroup
+              title="Notes"
+              documents={sidebarGroups.notes}
+              activePath={activeDoc?.path}
+              setActivePath={setActiveDocument}
+              showDocumentHover={showDocumentHover}
+              hideDocumentHover={() => setHoveredDocument(null)}
+            />
+          </div>
+          <div className="sidebar-footer">
+            <button
+              className={settingsOpen ? "active sidebar-settings-button" : "sidebar-settings-button"}
+              onClick={() => setSettingsOpen(true)}
+              title="Settings"
+              aria-label="Settings"
+            >
+              <Settings size={17} />
+              <span>Settings</span>
             </button>
           </div>
         </aside>
+        {hoveredDocument && <DocumentHoverCard hover={hoveredDocument} />}
+        <button
+          className="resize-handle resize-handle-left"
+          onPointerDown={(event) => {
+            event.preventDefault();
+            setResizingSidebar("left");
+          }}
+          title="Resize document sidebar"
+          aria-label="Resize document sidebar"
+        />
 
-        <section className="reader">
+        <header className="topbar">
+          <div className="doc-heading">
+            <strong>{settingsOpen ? "Settings" : activeDoc?.title ?? "No document"}</strong>
+            <span>{settingsOpen ? state.settings.title : activeDoc?.path}</span>
+          </div>
+          {!settingsOpen && <VersionChip versions={state.versions} documentPath={activeDoc?.path} />}
+          <button className="icon-button" onClick={() => setTheme(theme === "dark" ? "light" : "dark")} title="Toggle theme">
+            {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
+          </button>
+          <button className="icon-button" onClick={() => setRightOpen(!rightOpen)} title="Toggle threads">
+            {rightOpen ? <PanelRightClose size={18} /> : <ChevronLeft size={18} />}
+          </button>
+        </header>
+
+        <section className="reader" onScroll={handleReaderScroll} style={{ "--reader-font-size": `${readerFontSize}px` } as React.CSSProperties}>
+          {readerAtTop && !settingsOpen && (
+            <div className="reader-text-controls" aria-label="Reader text size controls">
+              <button onClick={() => adjustReaderFontSize(-1)} title="Decrease text size" aria-label="Decrease text size">
+                -
+              </button>
+              <button onClick={() => adjustReaderFontSize(1)} title="Increase text size" aria-label="Increase text size">
+                +
+              </button>
+            </div>
+          )}
           {error && <div className="notice">{error}</div>}
-          {settingsOpen && (
+          {settingsOpen ? (
             <SettingsPanel
               activeDoc={activeDoc}
               settings={state.settings}
@@ -419,55 +825,68 @@ function App() {
               publishActiveDocument={publishActiveDocument}
               publishBookToNotion={publishBookToNotion}
             />
+          ) : (
+            <article
+              className="document"
+              onMouseUp={captureSelection}
+              onClick={focusThreadFromDocument}
+              dangerouslySetInnerHTML={{ __html: documentHtml }}
+            />
           )}
-          <article
-            className="document"
-            onMouseUp={() => setSelectedText(window.getSelection()?.toString().trim() ?? "")}
-            dangerouslySetInnerHTML={{ __html: marked.parse(activeDoc?.content ?? "") }}
-          />
+          {folderPickerOpen && (
+            <FolderPicker
+              listing={pickerListing}
+              pickerPath={pickerPath}
+              setPickerPath={setPickerPath}
+              listDirectory={listDirectory}
+              openRepoAt={openRepoAt}
+              close={() => setFolderPickerOpen(false)}
+            />
+          )}
         </section>
 
         <aside className="right-pane">
-          <div className="thread-toolbar">
-            <div className="pane-title">Threads</div>
-            <label className="check">
-              <input type="checkbox" checked={showHidden} onChange={(event) => setShowHidden(event.target.checked)} />
-              History
-            </label>
-          </div>
-          <div className="composer">
-            <div className="segmented">
-              <button className={composer === "comment" ? "active" : ""} onClick={() => setComposer("comment")}>
-                <MessageSquarePlus size={15} /> Comment
-              </button>
-              <button className={composer === "proposal" ? "active" : ""} onClick={() => setComposer("proposal")}>
-                <History size={15} /> Proposal
-              </button>
-              <button className={composer === "ai" ? "active" : ""} onClick={() => setComposer("ai")}>
-                <Sparkles size={15} /> AI
-              </button>
+          <div className="request-composer">
+            <div className="request-composer-title">
+              <MessageSquarePlus size={16} />
+              <span>New request</span>
             </div>
-            {selectedText && <p className="selection">Selected: {selectedText.slice(0, 140)}</p>}
-            <textarea value={body} onChange={(event) => setBody(event.target.value)} placeholder={composer === "ai" ? "Ask an AI actor..." : "Write a note..."} />
-            {composer === "proposal" && (
-              <>
-                <select value={operation} onChange={(event) => setOperation(event.target.value as Operation)}>
-                  <option value="replace_selection">replace selection</option>
-                  <option value="insert_after_selection">insert after selection</option>
-                  <option value="delete_selection">delete selection</option>
-                  <option value="replace_document">replace document</option>
-                </select>
-                <textarea value={replacement} onChange={(event) => setReplacement(event.target.value)} placeholder="Replacement markdown" />
-              </>
+            {selectedText ? (
+              <blockquote className="selection-preview">{selectedText}</blockquote>
+            ) : (
+              <p className="empty-selection">Select text in the manuscript.</p>
             )}
-            <button onClick={submitThread}>{composer === "ai" ? "Record request" : "Create"}</button>
+            <textarea value={body} onChange={(event) => setBody(event.target.value)} placeholder="Add the end-user request..." />
+            <button onClick={submitThread} disabled={!selectedText.trim() || !body.trim()}>
+              Attach request
+            </button>
           </div>
           <div className="threads">
+            {visibleThreads.length === 0 && <div className="empty-thread-list">No open requests for this document.</div>}
             {visibleThreads.map((thread) => (
-              <ThreadCard key={thread.id} thread={thread} setStatus={setStatus} acceptProposal={acceptProposal} />
+              <ThreadCard
+                key={thread.id}
+                thread={thread}
+                focused={thread.id === focusedThreadId}
+                agentOptions={agentOptions}
+                actorNameById={actorNameById}
+                askAgent={askAgent}
+                focus={() => setFocusedThreadId(thread.id)}
+                setStatus={setStatus}
+                acceptProposal={acceptProposal}
+              />
             ))}
           </div>
         </aside>
+        <button
+          className="resize-handle resize-handle-right"
+          onPointerDown={(event) => {
+            event.preventDefault();
+            setResizingSidebar("right");
+          }}
+          title="Resize thread sidebar"
+          aria-label="Resize thread sidebar"
+        />
       </div>
     </main>
   );
@@ -483,39 +902,178 @@ function VersionChip({ versions, documentPath }: { versions: Version[]; document
   );
 }
 
+function DocumentGroup({
+  title,
+  documents,
+  activePath,
+  setActivePath,
+  showDocumentHover,
+  hideDocumentHover
+}: {
+  title: string;
+  documents: DocumentMeta[];
+  activePath?: string;
+  setActivePath: (path: string) => void;
+  showDocumentHover: (doc: DocumentMeta, event: React.SyntheticEvent<HTMLElement>) => void;
+  hideDocumentHover: () => void;
+}) {
+  if (!documents.length) return null;
+  return (
+    <section className="document-group">
+      <div className="document-group-title">{title}</div>
+      {documents.map((doc) => (
+        <DocumentButton
+          key={doc.path}
+          doc={doc}
+          activePath={activePath}
+          setActivePath={setActivePath}
+          showDocumentHover={showDocumentHover}
+          hideDocumentHover={hideDocumentHover}
+        />
+      ))}
+    </section>
+  );
+}
+
+function DocumentButton({
+  doc,
+  activePath,
+  setActivePath,
+  showDocumentHover,
+  hideDocumentHover
+}: {
+  doc: DocumentMeta;
+  activePath?: string;
+  setActivePath: (path: string) => void;
+  showDocumentHover: (doc: DocumentMeta, event: React.SyntheticEvent<HTMLElement>) => void;
+  hideDocumentHover: () => void;
+}) {
+  const Icon = doc.type === "summary" ? Library : doc.type === "chapter" ? BookOpen : FileText;
+  return (
+    <button
+      className={`${doc.path === activePath ? "active " : ""}document-button document-${doc.type}`}
+      onClick={() => setActivePath(doc.path)}
+      onMouseEnter={(event) => showDocumentHover(doc, event)}
+      onMouseLeave={hideDocumentHover}
+      onFocus={(event) => showDocumentHover(doc, event)}
+      onBlur={hideDocumentHover}
+    >
+      {doc.type !== "chapter" && <Icon className="document-icon" size={17} />}
+      {doc.type === "chapter" && <span className="chapter-number">{doc.order + 1}</span>}
+      <span className="document-title">{doc.title}</span>
+    </button>
+  );
+}
+
+function DocumentHoverCard({ hover }: { hover: { doc: DocumentMeta; top: number; left: number } }) {
+  return (
+    <div className="document-hover-card" style={{ top: hover.top, left: hover.left }} aria-hidden="true">
+      <strong>{hover.doc.title}</strong>
+      <span>{hover.doc.type}</span>
+      <span>{hover.doc.path}</span>
+      <span>Order {hover.doc.order + 1}</span>
+    </div>
+  );
+}
+
 function ThreadCard({
   thread,
+  focused,
+  agentOptions,
+  actorNameById,
+  askAgent,
+  focus,
   setStatus,
   acceptProposal
 }: {
   thread: Thread;
+  focused: boolean;
+  agentOptions: AgentOption[];
+  actorNameById: Map<string, string>;
+  askAgent: (thread: Thread, agent: AgentOption) => void;
+  focus: () => void;
   setStatus: (thread: Thread, status: Status) => void;
   acceptProposal: (thread: Thread, proposal: Proposal) => void;
 }) {
-  const proposals = thread.items.flatMap((item) => (item.proposal ? [item.proposal] : []));
+  const requestItem = thread.items.find((item) => item.type === "comment" || item.type === "question") ?? thread.items[0];
+  const proposalItems = thread.items.filter((item): item is ThreadItem & { proposal: Proposal } => Boolean(item.proposal));
+  const agentRequestItems = thread.items.filter((item) => item.type === "ai_request");
+  const requestActorName = actorNameById.get(requestItem?.actorId ?? "") ?? "End-user";
+  const requestedAgentNames = new Set(
+    agentRequestItems
+      .map((item) => agentOptions.find((agent) => item.body.includes(agent.name))?.name)
+      .filter((name): name is string => Boolean(name))
+  );
   return (
-    <section className="thread-card">
-      <div className="thread-head">
-        <span className={`status ${thread.status}`}>{thread.status}</span>
-        <small>{thread.anchor.type}</small>
+    <section className={focused ? "focused thread-card" : "thread-card"} onClick={focus}>
+      <div className="comment-head">
+        <span className="comment-avatar">{initials(requestActorName)}</span>
+        <div>
+          <strong>{requestActorName}</strong>
+          <small>{formatTime(requestItem?.createdAt ?? thread.createdAt)}</small>
+        </div>
+        {thread.status === "stale" && <span className="thread-state">stale</span>}
       </div>
       {thread.anchor.selectedText && <blockquote>{thread.anchor.selectedText}</blockquote>}
-      {thread.items.map((item) => (
-        <div key={item.id} className="thread-item">
-          <small>{item.type}</small>
-          <p>{item.body}</p>
-          {item.proposal && (
-            <pre>{item.proposal.replacement || item.proposal.operation}</pre>
-          )}
-        </div>
-      ))}
-      <div className="thread-actions">
-        {proposals.map((proposal) => (
-          <button key={proposal.id} onClick={() => acceptProposal(thread, proposal)}>Accept</button>
+      <p className="request-body">{requestItem?.body}</p>
+      <div className="agent-actions">
+        {agentOptions.map((agent) => (
+          <button
+            key={agent.id}
+            className="agent-button"
+            onClick={(event) => {
+              event.stopPropagation();
+              askAgent(thread, agent);
+            }}
+          >
+            <Sparkles size={14} />
+            <span>{requestedAgentNames.has(agent.name) ? `Asked ${agent.name}` : agent.name}</span>
+          </button>
         ))}
-        <button onClick={() => setStatus(thread, "rejected")}>Reject</button>
-        <button onClick={() => setStatus(thread, "resolved")}>Resolve</button>
       </div>
+      {proposalItems.length > 0 && (
+        <div className="proposal-list">
+          {proposalItems.map((item) => (
+            <div key={item.id} className="proposal-card">
+              <div className="proposal-head">
+                <Sparkles size={14} />
+                <strong>{actorNameById.get(item.actorId) ?? "Agent proposal"}</strong>
+                <small>{formatOperation(item.proposal.operation)}</small>
+              </div>
+              {item.body && <p>{item.body}</p>}
+              <pre>{item.proposal.replacement || formatOperation(item.proposal.operation)}</pre>
+              <div className="thread-actions">
+                <button
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    acceptProposal(thread, item.proposal);
+                  }}
+                >
+                  Accept
+                </button>
+                <button
+                  className="secondary"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setStatus(thread, "rejected");
+                  }}
+                >
+                  Decline
+                </button>
+                <button
+                  className="secondary"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setStatus(thread, "superseded");
+                  }}
+                >
+                  Stash
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
     </section>
   );
 }
@@ -617,8 +1175,275 @@ function SettingsPanel({
   );
 }
 
+function FolderPicker({
+  listing,
+  pickerPath,
+  setPickerPath,
+  listDirectory,
+  openRepoAt,
+  close
+}: {
+  listing: DirectoryListing | null;
+  pickerPath: string;
+  setPickerPath: (path: string) => void;
+  listDirectory: (path: string) => Promise<void>;
+  openRepoAt: (path: string) => Promise<void>;
+  close: () => void;
+}) {
+  return (
+    <section className="folder-picker" role="dialog" aria-label="Choose book repo">
+      <div className="folder-picker-head">
+        <div>
+          <h2>Choose Book Repo</h2>
+          <p>Select a folder that contains <code>.booktool/settings.json</code>.</p>
+        </div>
+        <button className="secondary" onClick={close}>Close</button>
+      </div>
+      <div className="folder-path-row">
+        <input value={pickerPath} onChange={(event) => setPickerPath(event.target.value)} />
+        <button onClick={() => listDirectory(pickerPath)}>Go</button>
+      </div>
+      {listing && (
+        <>
+          <div className="folder-actions">
+            {listing.parentPath && (
+              <button className="secondary" onClick={() => listDirectory(listing.parentPath!)}>
+                Up
+              </button>
+            )}
+            <button disabled={!listing.isScriptStudioRepo} onClick={() => openRepoAt(listing.path)}>
+              <FolderOpen size={15} /> Open selected repo
+            </button>
+            <span className={listing.isScriptStudioRepo ? "repo-valid" : "repo-invalid"}>
+              {listing.isScriptStudioRepo ? "Script Studio repo" : "Not a Script Studio repo"}
+            </span>
+          </div>
+          <div className="folder-list">
+            {listing.directories.map((directory) => (
+              <button key={directory.path} onClick={() => listDirectory(directory.path)}>
+                <FolderOpen size={15} />
+                <span>{directory.name}</span>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
 function errorMessage(err: unknown) {
   return err instanceof Error ? err.message : "Unknown error";
+}
+
+function renderDocumentHtml(content: string, highlights: DocumentHighlight[]) {
+  const parsed = marked.parse(content);
+  const html = typeof parsed === "string" ? parsed : "";
+  return applyThreadHighlights(html, highlights);
+}
+
+function applyThreadHighlights(html: string, highlights: DocumentHighlight[]) {
+  if (!highlights.length || typeof document === "undefined") return html;
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const orderedHighlights = highlights
+    .filter((highlight) => highlight.text.trim())
+    .sort((a, b) => Number(b.active) - Number(a.active) || b.text.length - a.text.length);
+  for (const highlight of orderedHighlights) {
+    highlightFirstTextMatch(template.content, highlight);
+  }
+  return template.innerHTML;
+}
+
+function highlightFirstTextMatch(root: DocumentFragment, highlight: DocumentHighlight) {
+  const text = highlight.text.trim();
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue?.includes(text)) return NodeFilter.FILTER_SKIP;
+      const parent = node.parentElement;
+      if (parent?.closest("mark.thread-anchor")) return NodeFilter.FILTER_SKIP;
+      return NodeFilter.FILTER_ACCEPT;
+    }
+  });
+  const node = walker.nextNode();
+  if (!node?.parentNode) return;
+
+  const value = node.nodeValue ?? "";
+  const index = value.indexOf(text);
+  if (index < 0) return;
+
+  const before = value.slice(0, index);
+  const after = value.slice(index + text.length);
+  const parent = node.parentNode;
+  if (before) parent.insertBefore(document.createTextNode(before), node);
+
+  const mark = document.createElement("mark");
+  mark.className = highlight.active ? "active thread-anchor" : "thread-anchor";
+  mark.dataset.threadId = highlight.id;
+  mark.textContent = text;
+  parent.insertBefore(mark, node);
+
+  if (after) parent.insertBefore(document.createTextNode(after), node);
+  parent.removeChild(node);
+}
+
+function buildAgentOptions(settings?: SettingsState) {
+  const actorAgents =
+    settings?.actors
+      .filter((actor) => actor.type === "ai")
+      .map((actor) => ({ id: actor.id, name: actor.name, enabled: true })) ?? [];
+  const providerAgents = Object.entries(settings?.aiProviders ?? {}).map(([id, config]) => ({
+    id,
+    name: formatProviderName(id),
+    enabled: config.enabled
+  }));
+  const agents = actorAgents.length ? actorAgents : providerAgents;
+  return agents.length ? agents : [{ id: "agent", name: "Agent", enabled: true }];
+}
+
+function formatProviderName(id: string) {
+  if (id === "codexCli") return "Codex";
+  if (id === "claudeCode") return "Claude";
+  return id
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/[-_]+/g, " ")
+    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function initials(name: string) {
+  const letters = name
+    .trim()
+    .split(/\s+/)
+    .map((part) => part[0])
+    .join("")
+    .slice(0, 2);
+  return letters || "?";
+}
+
+function formatTime(value: string) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+}
+
+function formatOperation(operation: Operation) {
+  return operation.replace(/_/g, " ");
+}
+
+function nextChapterDraft(state: BookState | null) {
+  const documents = state?.documents ?? [];
+  const paths = new Set(documents.map((doc) => doc.path));
+  let chapterNumber = documents.filter((doc) => doc.type === "chapter").length + 1;
+  let path = `chapters/chapter-${chapterNumber}.md`;
+  while (paths.has(path)) {
+    chapterNumber += 1;
+    path = `chapters/chapter-${chapterNumber}.md`;
+  }
+  return {
+    path,
+    title: `Chapter ${chapterNumber}`,
+    type: "chapter" as DocumentType
+  };
+}
+
+function nextPartTitle(state: BookState | null) {
+  return `Part ${(state?.settings.parts?.length ?? 0) + 1}`;
+}
+
+function readRecentRepos() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(RECENT_REPOS_KEY) ?? "[]");
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function rememberRepo(repoPath: string, setRecentRepos: React.Dispatch<React.SetStateAction<string[]>>) {
+  setRecentRepos((current) => {
+    const next = [repoPath, ...current.filter((path) => path !== repoPath)].slice(0, 8);
+    localStorage.setItem(RECENT_REPOS_KEY, JSON.stringify(next));
+    return next;
+  });
+}
+
+function readSidebarWidths() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SIDEBAR_WIDTHS_KEY) ?? "{}");
+    return {
+      left: clamp(Number(parsed.left) || 280, 220, 440),
+      right: clamp(Number(parsed.right) || 360, 280, 560)
+    };
+  } catch {
+    return { left: 280, right: 360 };
+  }
+}
+
+function readReaderFontSize() {
+  return clamp(Number(localStorage.getItem(READER_FONT_SIZE_KEY)) || 20, 16, 28);
+}
+
+function clamp(value: number, min: number, max: number) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function syncRepoUrl(state: BookState) {
+  const slug = uniqueRepoSlug(state);
+  const slugMap = readRepoSlugMap();
+  slugMap[slug] = state.repoPath;
+  localStorage.setItem(REPO_SLUGS_KEY, JSON.stringify(slugMap));
+  const nextPath = `/script/${slug}`;
+  if (window.location.pathname !== nextPath) {
+    window.history.pushState({ repoPath: state.repoPath }, "", nextPath);
+  }
+}
+
+function readRepoSlugMap() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(REPO_SLUGS_KEY) ?? "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function readCurrentRepoSlug() {
+  const match = window.location.pathname.match(/^\/script\/([^/]+)$/);
+  return match?.[1] ? decodeURIComponent(match[1]) : null;
+}
+
+function uniqueRepoSlug(state: BookState) {
+  const base = slugify(state.settings.title || lastPathSegment(state.repoPath) || "book");
+  const existing = readRepoSlugMap();
+  if (!existing[base] || existing[base] === state.repoPath) return base;
+  const repoSuffix = slugify(lastPathSegment(state.repoPath));
+  const candidate = `${base}-${repoSuffix}`;
+  if (!existing[candidate] || existing[candidate] === state.repoPath) return candidate;
+  return `${candidate}-${hashPath(state.repoPath)}`;
+}
+
+function slugify(value: string) {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/(^-|-$)/g, "") || "book";
+}
+
+function lastPathSegment(value: string) {
+  return value.split("/").filter(Boolean).at(-1) ?? "";
+}
+
+function hashPath(value: string) {
+  let hash = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = (hash * 31 + value.charCodeAt(index)) >>> 0;
+  }
+  return hash.toString(36).slice(0, 5);
 }
 
 createRoot(document.getElementById("root")!).render(

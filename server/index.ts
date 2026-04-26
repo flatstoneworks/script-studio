@@ -1,10 +1,16 @@
 import cors from "cors";
 import express from "express";
+import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
 import { z } from "zod";
 import { BookService } from "./bookService.js";
 
 const app = express();
 const service = new BookService();
+const execFileAsync = promisify(execFile);
 
 app.use(cors());
 app.use(express.json({ limit: "25mb" }));
@@ -30,14 +36,63 @@ app.post("/api/repos/open", asyncHandler(async (req, res) => {
   res.json(await service.openRepo(body.repoPath));
 }));
 
+app.get("/api/filesystem/home", asyncHandler(async (_req, res) => {
+  res.json({ path: os.homedir() });
+}));
+
+app.get("/api/filesystem/list", asyncHandler(async (req, res) => {
+  const directoryPath = z.string().min(1).parse(req.query.path);
+  const entries = await fs.readdir(directoryPath, { withFileTypes: true });
+  const directories = entries
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+    .map((entry) => ({
+      name: entry.name,
+      path: path.join(directoryPath, entry.name)
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const isScriptStudioRepo = await exists(path.join(directoryPath, ".booktool", "settings.json"));
+  res.json({
+    path: directoryPath,
+    parentPath: path.dirname(directoryPath) === directoryPath ? null : path.dirname(directoryPath),
+    directories,
+    isScriptStudioRepo
+  });
+}));
+
+app.post("/api/filesystem/pick-folder", asyncHandler(async (_req, res) => {
+  if (process.platform !== "darwin") {
+    throw new Error("Native folder selection is currently implemented for macOS only.");
+  }
+  const { stdout } = await execFileAsync("osascript", [
+    "-e",
+    'POSIX path of (choose folder with prompt "Choose a Script Studio book repo")'
+  ]);
+  res.json({ path: stdout.trim().replace(/\/$/, "") });
+}));
+
 app.post("/api/documents", asyncHandler(async (req, res) => {
   const body = z.object({
     path: z.string().min(1),
     title: z.string().min(1),
     type: documentType,
+    partId: z.string().optional(),
     content: z.string().optional()
   }).parse(req.body);
   res.json(await service.addDocument(body));
+}));
+
+app.post("/api/parts", asyncHandler(async (req, res) => {
+  const body = z.object({ title: z.string().min(1) }).parse(req.body);
+  res.json(await service.addPart(body));
+}));
+
+app.patch("/api/parts/:id", asyncHandler(async (req, res) => {
+  const body = z.object({
+    title: z.string().min(1).optional(),
+    order: z.number().optional(),
+    collapsed: z.boolean().optional()
+  }).parse(req.body);
+  res.json(await service.updatePart({ id: String(req.params.id), ...body }));
 }));
 
 app.patch("/api/documents/meta", asyncHandler(async (req, res) => {
@@ -165,4 +220,13 @@ function formatZodError(err: z.ZodError) {
       return `${path}: ${issue.message}`;
     })
     .join("; ");
+}
+
+async function exists(filePath: string) {
+  try {
+    await fs.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
 }

@@ -28,6 +28,14 @@ export interface DocumentMeta {
   title: string;
   type: DocumentType;
   order: number;
+  partId?: string;
+}
+
+export interface BookPart {
+  id: string;
+  title: string;
+  order: number;
+  collapsed?: boolean;
 }
 
 export interface Anchor {
@@ -79,6 +87,7 @@ export interface DocumentVersion {
 export interface BookSettings {
   schemaVersion: 1;
   title: string;
+  parts?: BookPart[];
   documents: DocumentMeta[];
   actors: Actor[];
   aiProviders: {

@@ -50,6 +50,7 @@ export class BookService {
     const settings: BookSettings = {
       schemaVersion: 1,
       title,
+      parts: [{ id: "part-1", title: "Part 1", order: 0, collapsed: false }],
       documents: [{ path: "summary.md", title: "Summary", type: "summary", order: 0 }],
       actors: [ownerActor()],
       aiProviders: {
@@ -105,7 +106,7 @@ export class BookService {
     };
   }
 
-  async addDocument(input: { path: string; title: string; type: DocumentType; content?: string }) {
+  async addDocument(input: { path: string; title: string; type: DocumentType; partId?: string; content?: string }) {
     const repoPath = this.requireRepo();
     const settings = await this.readSettings();
     const docPath = sanitizeRelativeMarkdownPath(input.path);
@@ -119,7 +120,8 @@ export class BookService {
       path: docPath,
       title: input.title,
       type: input.type,
-      order: settings.documents.length
+      order: settings.documents.length,
+      partId: input.type === "chapter" ? input.partId || settings.parts?.[0]?.id : undefined
     });
     await this.writeSettings(settings);
     await this.appendEvent(repoPath, "document_added", settings.currentActorId, { path: docPath });
@@ -136,6 +138,41 @@ export class BookService {
     await this.writeSettings(settings);
     await this.appendEvent(repoPath, "document_meta_updated", settings.currentActorId, { path: input.path });
     await this.commit(repoPath, `Update document metadata for ${input.path}`);
+    return this.getState();
+  }
+
+  async addPart(input: { title: string }) {
+    const repoPath = this.requireRepo();
+    const settings = await this.readSettings();
+    settings.parts ??= [];
+    const part = {
+      id: slug(input.title) || nanoid(),
+      title: input.title,
+      order: settings.parts.length,
+      collapsed: false
+    };
+    if (settings.parts.some((candidate) => candidate.id === part.id)) {
+      part.id = `${part.id}-${nanoid(5)}`;
+    }
+    settings.parts.push(part);
+    await this.writeSettings(settings);
+    await this.appendEvent(repoPath, "part_added", settings.currentActorId, { partId: part.id });
+    await this.commit(repoPath, `Add part ${part.title}`);
+    return this.getState();
+  }
+
+  async updatePart(input: { id: string; title?: string; order?: number; collapsed?: boolean }) {
+    const repoPath = this.requireRepo();
+    const settings = await this.readSettings();
+    settings.parts ??= [];
+    const part = settings.parts.find((candidate) => candidate.id === input.id);
+    if (!part) throw new Error("Part not found.");
+    if (input.title !== undefined) part.title = input.title;
+    if (input.order !== undefined) part.order = input.order;
+    if (input.collapsed !== undefined) part.collapsed = input.collapsed;
+    await this.writeSettings(settings);
+    await this.appendEvent(repoPath, "part_updated", settings.currentActorId, { partId: part.id });
+    await this.commit(repoPath, `Update part ${part.title}`);
     return this.getState();
   }
 
@@ -375,6 +412,7 @@ export class BookService {
   private async readSettings() {
     const settings = await readJson<BookSettings>(path.join(this.requireRepo(), SETTINGS_FILE));
     settings.notion ??= defaultNotionSettings();
+    settings.parts ??= [];
     return settings;
   }
 
