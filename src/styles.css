@@ -571,6 +571,10 @@ small,
   box-shadow: var(--shadow);
 }
 
+.cli-queue-panel {
+  width: min(560px, calc(100vw - 24px));
+}
+
 .notification-head {
   min-height: calc(var(--space) * 11);
   padding: 0 calc(var(--space) * 3);
@@ -578,6 +582,24 @@ small,
   align-items: center;
   justify-content: space-between;
   border-bottom: 1px solid var(--line);
+}
+
+.notification-head-copy {
+  min-width: 0;
+  display: grid;
+  gap: 1px;
+}
+
+.notification-head-copy strong,
+.notification-head-copy small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notification-head-copy small {
+  color: var(--muted);
+  font-size: var(--text-xs);
 }
 
 .notification-head .icon-button {
@@ -629,6 +651,10 @@ small,
   cursor: pointer;
 }
 
+.cli-queue-panel .notification-item {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
 .notification-item:hover,
 .notification-item:focus-visible {
   background: hsl(var(--hover-bg) / 0.42);
@@ -641,6 +667,16 @@ small,
   border-radius: var(--radius-md);
   display: grid;
   place-items: center;
+  background: hsl(var(--primary) / 0.14);
+  color: var(--accent);
+}
+
+.notification-status-queued {
+  background: hsl(var(--muted) / 0.14);
+  color: var(--muted);
+}
+
+.notification-status-running {
   background: hsl(var(--primary) / 0.14);
   color: var(--accent);
 }
@@ -658,7 +694,9 @@ small,
 .notification-copy,
 .notification-title-row,
 .notification-meta,
-.notification-error {
+.notification-error,
+.notification-path,
+.notification-command {
   min-width: 0;
 }
 
@@ -677,7 +715,9 @@ small,
 .notification-title-row strong,
 .notification-title-row small,
 .notification-meta,
-.notification-error span {
+.notification-error span,
+.notification-path,
+.notification-command {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -703,6 +743,20 @@ small,
   gap: calc(var(--space) * 1.5);
   color: var(--muted);
   font-size: var(--text-sm);
+}
+
+.notification-path {
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+
+.notification-command {
+  display: block;
+  padding: calc(var(--space) * 1) calc(var(--space) * 1.5);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: hsl(var(--surface-faint));
+  color: var(--muted);
 }
 
 .notification-error {

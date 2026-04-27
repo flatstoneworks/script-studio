@@ -4,7 +4,6 @@ import { marked } from "marked";
 import {
   ArrowDown,
   ArrowUp,
-  Bell,
   BookOpen,
   Bot,
   ChevronDown,
@@ -22,6 +21,7 @@ import {
   FolderOpen,
   History,
   Library,
+  ListOrdered,
   Loader2,
   MessageSquarePlus,
   Moon,
@@ -1208,11 +1208,14 @@ function PendingChangesBanner({
 
 function AgentNotifications({ jobs, focusJob }: { jobs: AgentJob[]; focusJob: (job: AgentJob) => void }) {
   const [open, setOpen] = React.useState(false);
-  const [dismissedActiveIds, setDismissedActiveIds] = React.useState<Set<string>>(new Set());
   const sortedJobs = React.useMemo(() => sortAgentJobs(jobs), [jobs]);
-  const activeJobs = sortedJobs.filter((job) => isAgentJobActive(job.status) && !dismissedActiveIds.has(job.id));
-  const recentJobs = sortedJobs.filter((job) => !isAgentJobActive(job.status)).slice(0, 10);
-  const totalCount = activeJobs.length + recentJobs.length;
+  const activeJobs = React.useMemo(() => sortAgentQueueJobs(jobs.filter((job) => isAgentJobActive(job.status))), [jobs]);
+  const historyJobs = sortedJobs.filter((job) => !isAgentJobActive(job.status));
+  const queuePositionByJobId = React.useMemo(
+    () => new Map(activeJobs.filter((job) => job.status === "queued").map((job, index) => [job.id, index + 1])),
+    [activeJobs]
+  );
+  const totalCount = activeJobs.length + historyJobs.length;
 
   function openJob(job: AgentJob) {
     focusJob(job);
@@ -1224,48 +1227,48 @@ function AgentNotifications({ jobs, focusJob }: { jobs: AgentJob[]; focusJob: (j
       <button
         className={open ? "active icon-button notification-button" : "icon-button notification-button"}
         onClick={() => setOpen(!open)}
-        title="Agent activity"
-        aria-label="Agent activity"
+        title="CLI queue"
+        aria-label="CLI queue"
       >
-        <Bell size={18} />
+        <ListOrdered size={18} />
         {activeJobs.length > 0 && <span className="notification-badge">{activeJobs.length > 9 ? "9+" : activeJobs.length}</span>}
       </button>
       {open && (
         <>
-          <button className="notification-scrim" onClick={() => setOpen(false)} aria-label="Close activity" />
-          <div className="notification-panel">
+          <button className="notification-scrim" onClick={() => setOpen(false)} aria-label="Close CLI queue" />
+          <div className="notification-panel cli-queue-panel">
             <div className="notification-head">
-              <strong>Activity</strong>
-              <button className="icon-button" onClick={() => setOpen(false)} title="Close activity" aria-label="Close activity">
+              <div className="notification-head-copy">
+                <strong>CLI Queue</strong>
+                <small>{formatQueueSummary(activeJobs.length, historyJobs.length)}</small>
+              </div>
+              <button className="icon-button" onClick={() => setOpen(false)} title="Close CLI queue" aria-label="Close CLI queue">
                 <X size={15} />
               </button>
             </div>
             {totalCount === 0 ? (
               <div className="notification-empty">
-                <Bell size={28} />
-                <span>No recent agent activity</span>
+                <ListOrdered size={28} />
+                <span>No CLI requests queued yet</span>
               </div>
             ) : (
               <div className="notification-list">
                 {activeJobs.length > 0 && (
-                  <NotificationSection title={`In Progress (${activeJobs.length})`} icon={<Loader2 size={13} className="spin-icon" />}>
+                  <NotificationSection title={`Queue (${activeJobs.length})`} icon={<ListOrdered size={13} />}>
                     {activeJobs.map((job) => (
                       <AgentNotificationItem
                         key={job.id}
                         job={job}
                         active
+                        queuePosition={queuePositionByJobId.get(job.id)}
                         openJob={openJob}
-                        dismiss={(event) => {
-                          event.stopPropagation();
-                          setDismissedActiveIds((current) => new Set(current).add(job.id));
-                        }}
                       />
                     ))}
                   </NotificationSection>
                 )}
-                {recentJobs.length > 0 && (
-                  <NotificationSection title={`Recent (${recentJobs.length})`} icon={<Clock size={13} />}>
-                    {recentJobs.map((job) => (
+                {historyJobs.length > 0 && (
+                  <NotificationSection title={`History (${historyJobs.length})`} icon={<History size={13} />}>
+                    {historyJobs.map((job) => (
                       <AgentNotificationItem key={job.id} job={job} openJob={openJob} />
                     ))}
                   </NotificationSection>
@@ -1295,14 +1298,14 @@ function AgentNotificationItem({
   job,
   active = false,
   openJob,
-  dismiss
+  queuePosition
 }: {
   job: AgentJob;
   active?: boolean;
   openJob: (job: AgentJob) => void;
-  dismiss?: (event: React.MouseEvent) => void;
+  queuePosition?: number;
 }) {
-  const Icon = job.status === "failed" ? XCircle : job.status === "completed" ? CheckCircle2 : Bot;
+  const Icon = job.status === "failed" ? XCircle : job.status === "completed" ? CheckCircle2 : job.status === "queued" ? Clock : Bot;
   return (
     <div
       className="notification-item"
@@ -1317,18 +1320,24 @@ function AgentNotificationItem({
       }}
     >
       <span className={`notification-status notification-status-${job.status}`}>
-        {active ? <Loader2 size={16} className="spin-icon" /> : <Icon size={16} />}
+        {job.status === "running" ? <Loader2 size={16} className="spin-icon" /> : <Icon size={16} />}
       </span>
       <span className="notification-copy">
         <span className="notification-title-row">
-          <strong>{job.instruction}</strong>
-          <small>{job.providerName}</small>
+          <strong>{formatAgentJobTitle(job)}</strong>
+          <small>{active ? formatQueuePosition(job, queuePosition) : job.providerName}</small>
         </span>
         <span className="notification-meta">
-          {agentJobStatusText(job)}
+          <span>{job.providerName}</span>
+          <span aria-hidden="true">·</span>
+          <span>{job.mode === "edit" ? "Edit" : "Ask"}</span>
+          <span aria-hidden="true">·</span>
+          <span>{agentJobQueueStatusText(job)}</span>
           <span aria-hidden="true">·</span>
           {formatRelativeTime(job.completedAt ?? job.startedAt ?? job.createdAt)}
         </span>
+        <span className="notification-path">{job.documentPath}</span>
+        {job.command && <code className="notification-command">{job.command}</code>}
         {job.error && (
           <span className="notification-error">
             <span>{job.error}</span>
@@ -1351,11 +1360,6 @@ function AgentNotificationItem({
           </span>
         )}
       </span>
-      {dismiss && (
-        <button className="notification-dismiss" onClick={dismiss} title="Hide" aria-label="Hide">
-          <X size={13} />
-        </button>
-      )}
     </div>
   );
 }
@@ -2008,6 +2012,10 @@ function sortAgentJobs(jobs: AgentJob[]) {
   return jobs.slice().sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 }
 
+function sortAgentQueueJobs(jobs: AgentJob[]) {
+  return jobs.slice().sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+}
+
 function isAgentJobActive(status: AgentJobStatus) {
   return status === "queued" || status === "running";
 }
@@ -2042,6 +2050,32 @@ function agentJobStatusText(job: AgentJob) {
   if (job.status === "completed") return job.mode === "edit" && job.changedPaths?.length ? "Edits pending review" : "Completed";
   if (job.status === "failed") return job.error ? `Failed: ${job.error}` : "Failed";
   return "Cancelled";
+}
+
+function agentJobQueueStatusText(job: AgentJob) {
+  if (job.status === "queued") return "Waiting in queue";
+  if (job.status === "running") return `Running ${Math.round(job.progress)}%`;
+  if (job.status === "completed") return job.mode === "edit" && job.changedPaths?.length ? "Edits pending review" : "Completed";
+  if (job.status === "failed") return "Failed";
+  return "Cancelled";
+}
+
+function formatAgentJobTitle(job: AgentJob) {
+  const instruction = job.instruction.trim();
+  if (instruction) return instruction;
+  return `${job.providerName} ${job.mode === "edit" ? "edit request" : "question"}`;
+}
+
+function formatQueuePosition(job: AgentJob, position?: number) {
+  if (job.status === "running") return "Running";
+  if (position === 1) return "Next";
+  return position ? `#${position}` : "Queued";
+}
+
+function formatQueueSummary(activeCount: number, historyCount: number) {
+  const total = activeCount + historyCount;
+  if (activeCount > 0) return `${activeCount} active, ${total} total`;
+  return `${total} ${total === 1 ? "request" : "requests"}`;
 }
 
 function formatTime(value: string) {
