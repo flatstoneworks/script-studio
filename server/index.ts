@@ -17,6 +17,7 @@ app.use(express.json({ limit: "25mb" }));
 
 const documentType = z.enum(["summary", "chapter", "note"]);
 const status = z.enum(["open", "in_discussion", "accepted", "rejected", "resolved", "superseded", "stale"]);
+const agentRequestMode = z.enum(["ask", "edit"]);
 const proposalOperation = z.enum([
   "replace_selection",
   "insert_after_selection",
@@ -114,6 +115,12 @@ app.post("/api/threads", asyncHandler(async (req, res) => {
       selectedText: z.string().optional(),
       start: z.number().optional(),
       end: z.number().optional(),
+      sourceStart: z.number().optional(),
+      sourceEnd: z.number().optional(),
+      documentVersionId: z.string().optional(),
+      documentContentHash: z.string().optional(),
+      contextBefore: z.string().optional(),
+      contextAfter: z.string().optional(),
       blockIndex: z.number().optional(),
       proposalId: z.string().optional()
     }),
@@ -183,16 +190,30 @@ app.get("/api/agent-jobs", asyncHandler(async (_req, res) => {
   res.json({ jobs: (await service.getState()).agentJobs });
 }));
 
+app.post("/api/ai/providers/:provider/enable", asyncHandler(async (req, res) => {
+  res.json(await service.enableAiProvider(String(req.params.provider)));
+}));
+
 app.post("/api/ai/request", asyncHandler(async (req, res) => {
   const body = z.object({
     threadId: z.string().min(1),
     documentPath: z.string(),
     selectedText: z.string().optional(),
     instruction: z.string().min(1),
-    provider: z.string().min(1)
+    provider: z.string().min(1),
+    mode: agentRequestMode.optional()
   }).parse(req.body);
 
   res.json(await service.enqueueAgentRequest(body));
+}));
+
+app.post("/api/changes/save", asyncHandler(async (req, res) => {
+  const body = z.object({ message: z.string().optional() }).parse(req.body ?? {});
+  res.json(await service.savePendingChanges(body));
+}));
+
+app.post("/api/changes/revert", asyncHandler(async (_req, res) => {
+  res.json(await service.revertPendingChanges());
 }));
 
 app.post("/api/export/:format", asyncHandler(async (req, res) => {

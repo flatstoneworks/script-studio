@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
@@ -7,8 +8,11 @@ import matter from "gray-matter";
 import { nanoid } from "nanoid";
 import type {
   AgentJob,
+  AgentRequestMode,
   Actor,
   Anchor,
+  AiProviderConfig,
+  AiProviderRuntime,
   BookSettings,
   BookState,
   DocumentMeta,
@@ -17,6 +21,7 @@ import type {
   EventRecord,
   LocalSettings,
   NotionSettings,
+  PendingChange,
   Proposal,
   Thread,
   ThreadItem,
@@ -36,10 +41,12 @@ const BOOKTOOL_GITIGNORE = path.join(BOOKTOOL_DIR, ".gitignore");
 const NOTION_VERSION = "2026-03-11";
 const AGENT_JOB_TIMEOUT_MS = 15 * 60 * 1000;
 const MAX_AGENT_OUTPUT_CHARS = 80_000;
+const FIRST_PARTY_AI_PROVIDERS = new Set(["codexCli", "claudeCode"]);
 
 export class BookService {
   private repoPath: string | null = null;
   private agentQueueRunning = new Set<string>();
+  private knownGitHeads = new Map<string, string | null>();
 
   async createRepo(repoPath: string, title = "Untitled Book") {
     await fs.mkdir(repoPath, { recursive: true });
@@ -70,6 +77,7 @@ export class BookService {
     await this.appendEvent(repoPath, "repo_created", settings.currentActorId, { title });
     await this.commit(repoPath, "Create Script Studio book repo");
     this.repoPath = repoPath;
+    await this.markKnownGitState(repoPath);
     return this.getState();
   }
 
@@ -78,9 +86,14 @@ export class BookService {
       throw new Error("This folder is not a Script Studio repo.");
     }
     this.repoPath = repoPath;
-    await this.ensureLocalIgnore(repoPath);
+    await this.ensureGit(repoPath);
+    const localIgnoreChanged = await this.ensureLocalIgnore(repoPath);
+    if (localIgnoreChanged) {
+      await this.commit(repoPath, "Update local settings ignore");
+    }
     await this.refreshDocumentsFromDisk();
     await this.recoverInterruptedAgentJobs(repoPath);
+    await this.markKnownGitState(repoPath);
     void this.processAgentQueue(repoPath);
     return this.getState();
   }
@@ -88,6 +101,7 @@ export class BookService {
   async getState(): Promise<BookState> {
     const repoPath = this.requireRepo();
     const settings = await this.readSettings();
+    const localSettings = await this.readLocalSettings();
     const documents = await Promise.all(
       settings.documents
         .slice()
@@ -104,16 +118,19 @@ export class BookService {
       threads: await this.readThreads(),
       versions: await this.readVersions(),
       agentJobs: await this.readAgentJobs(),
+      pendingChanges: await this.readPendingChanges(repoPath),
       integrations: {
         notion: {
-          hasToken: Boolean((await this.readLocalSettings()).notion?.token)
-        }
+          hasToken: Boolean(localSettings.notion?.token)
+        },
+        aiProviders: await this.describeAiProviders(settings)
       }
     };
   }
 
   async addDocument(input: { path: string; title: string; type: DocumentType; partId?: string; content?: string }) {
     const repoPath = this.requireRepo();
+    await this.assertNoExternalGitChanges(repoPath);
     const settings = await this.readSettings();
     const docPath = sanitizeRelativeMarkdownPath(input.path);
     if (settings.documents.some((doc) => doc.path === docPath)) {
@@ -137,6 +154,7 @@ export class BookService {
 
   async updateDocumentMeta(input: { path: string; title: string; type: DocumentType; order: number }) {
     const repoPath = this.requireRepo();
+    await this.assertNoExternalGitChanges(repoPath);
     const settings = await this.readSettings();
     const document = settings.documents.find((doc) => doc.path === input.path);
     if (!document) throw new Error("Document not found.");
@@ -149,6 +167,7 @@ export class BookService {
 
   async addPart(input: { title: string }) {
     const repoPath = this.requireRepo();
+    await this.assertNoExternalGitChanges(repoPath);
     const settings = await this.readSettings();
     settings.parts ??= [];
     const part = {
@@ -169,6 +188,7 @@ export class BookService {
 
   async updatePart(input: { id: string; title?: string; order?: number; collapsed?: boolean }) {
     const repoPath = this.requireRepo();
+    await this.assertNoExternalGitChanges(repoPath);
     const settings = await this.readSettings();
     settings.parts ??= [];
     const part = settings.parts.find((candidate) => candidate.id === input.id);
@@ -190,13 +210,18 @@ export class BookService {
     proposal?: Proposal;
   }) {
     const repoPath = this.requireRepo();
+    await this.assertNoExternalGitChanges(repoPath);
     const settings = await this.readSettings();
+    const anchor = await this.hydrateAnchor(repoPath, settings, {
+      ...input.anchor,
+      documentPath: input.documentPath
+    });
     const now = new Date().toISOString();
     const thread: Thread = {
       id: nanoid(),
       documentPath: input.documentPath,
       status: input.proposal ? "in_discussion" : "open",
-      anchor: input.anchor,
+      anchor,
       items: [
         {
           id: nanoid(),
@@ -220,6 +245,7 @@ export class BookService {
 
   async addThreadItem(threadId: string, input: { body: string; type: ThreadItem["type"]; proposal?: Proposal }) {
     const repoPath = this.requireRepo();
+    await this.assertNoExternalGitChanges(repoPath);
     const settings = await this.readSettings();
     const threads = await this.readThreads();
     const thread = findThread(threads, threadId);
@@ -245,11 +271,21 @@ export class BookService {
     selectedText?: string;
     instruction: string;
     provider: string;
+    mode?: AgentRequestMode;
   }) {
     const repoPath = this.requireRepo();
+    await this.assertNoExternalGitChanges(repoPath);
     const settings = await this.readSettings();
-    const providerConfig = settings.aiProviders[input.provider];
+    const mode = input.mode ?? "ask";
+    let providerConfig = settings.aiProviders[input.provider];
     if (!providerConfig) throw new Error("Agent provider is not configured.");
+    if (!providerConfig.enabled && FIRST_PARTY_AI_PROVIDERS.has(input.provider)) {
+      providerConfig = await this.enableFirstPartyAiProviderConfig(input.provider, providerConfig);
+      settings.aiProviders[input.provider] = providerConfig;
+      await this.writeSettings(settings);
+      await this.appendEvent(repoPath, "ai_provider_enabled", settings.currentActorId, { provider: input.provider });
+    }
+    if (!providerConfig.enabled) throw new Error(`${formatProviderName(input.provider)} is disabled in Settings.`);
 
     const threads = await this.readThreads();
     const thread = findThread(threads, input.threadId);
@@ -262,17 +298,18 @@ export class BookService {
       documentPath: input.documentPath,
       selectedText: input.selectedText,
       instruction: input.instruction,
+      mode,
       status: "queued",
       progress: 0,
       createdAt: now,
-      command: `${providerConfig.command} ${providerConfig.args}`.trim()
+      command: `${providerConfig.command} ${providerArgsForMode(providerConfig, mode)}`.trim()
     };
 
     thread.items.push({
       id: nanoid(),
       type: "ai_request",
       actorId: settings.currentActorId,
-      body: `Queued ${job.providerName} for this request.${input.instruction ? `\n\nRequest: ${input.instruction}` : ""}`,
+      body: `Queued ${job.providerName} to ${mode === "edit" ? "edit this document" : "answer this request"}.${input.instruction ? `\n\nRequest: ${input.instruction}` : ""}`,
       createdAt: now
     });
     thread.status = thread.status === "open" ? "in_discussion" : thread.status;
@@ -292,8 +329,23 @@ export class BookService {
     return this.getState();
   }
 
+  async enableAiProvider(providerId: string) {
+    const repoPath = this.requireRepo();
+    await this.assertNoExternalGitChanges(repoPath);
+    const settings = await this.readSettings();
+    const providerConfig = settings.aiProviders[providerId];
+    if (!providerConfig) throw new Error("Agent provider is not configured.");
+    if (!FIRST_PARTY_AI_PROVIDERS.has(providerId)) throw new Error("Only built-in providers can be auto-enabled.");
+    settings.aiProviders[providerId] = await this.enableFirstPartyAiProviderConfig(providerId, providerConfig);
+    await this.writeSettings(settings);
+    await this.appendEvent(repoPath, "ai_provider_enabled", settings.currentActorId, { provider: providerId });
+    await this.commit(repoPath, `Enable ${formatProviderName(providerId)}`);
+    return this.getState();
+  }
+
   async setThreadStatus(threadId: string, status: ThreadStatus) {
     const repoPath = this.requireRepo();
+    await this.assertNoExternalGitChanges(repoPath);
     const settings = await this.readSettings();
     const threads = await this.readThreads();
     const thread = findThread(threads, threadId);
@@ -307,6 +359,7 @@ export class BookService {
 
   async acceptProposal(threadId: string, proposalId: string) {
     const repoPath = this.requireRepo();
+    await this.assertNoExternalGitChanges(repoPath);
     const settings = await this.readSettings();
     const threads = await this.readThreads();
     const thread = findThread(threads, threadId);
@@ -346,6 +399,7 @@ export class BookService {
 
   async updateSettings(settings: BookSettings) {
     const repoPath = this.requireRepo();
+    await this.assertNoExternalGitChanges(repoPath);
     await this.writeSettings(settings);
     await this.appendEvent(repoPath, "settings_updated", settings.currentActorId, {});
     await this.commit(repoPath, "Update Script Studio settings");
@@ -354,6 +408,7 @@ export class BookService {
 
   async updateNotionSettings(input: { token?: string; parentPageId: string; enabled: boolean }) {
     const repoPath = this.requireRepo();
+    await this.assertNoExternalGitChanges(repoPath);
     const settings = await this.readSettings();
     const localSettings = await this.readLocalSettings();
     if (input.token !== undefined) {
@@ -382,6 +437,7 @@ export class BookService {
 
   async publishDocumentToNotion(documentPath: string) {
     const repoPath = this.requireRepo();
+    await this.assertNoExternalGitChanges(repoPath);
     const { settings, token, bookSettings } = await this.requireNotion();
     const document = bookSettings.documents.find((doc) => doc.path === documentPath);
     if (!document) throw new Error("Document not found.");
@@ -404,6 +460,7 @@ export class BookService {
 
   async publishBookToNotion() {
     const repoPath = this.requireRepo();
+    await this.assertNoExternalGitChanges(repoPath);
     const { settings, token, bookSettings } = await this.requireNotion();
     const chapters = bookSettings.documents
       .filter((doc) => doc.type === "chapter")
@@ -428,21 +485,65 @@ export class BookService {
 
   async exportBook(format: "pdf" | "docx" | "epub") {
     const repoPath = this.requireRepo();
+    await this.assertNoExternalGitChanges(repoPath);
     const settings = await this.readSettings();
-    const chapters = settings.documents
-      .filter((doc) => doc.type === "chapter")
-      .sort((a, b) => a.order - b.order);
-    const docs = chapters.length ? chapters : settings.documents.filter((doc) => doc.type !== "note");
-    const body = await Promise.all(docs.map((doc) => fs.readFile(path.join(repoPath, doc.path), "utf8")));
+    const docs = orderedBookDocuments(settings);
+    if (!docs.length) throw new Error("There are no manuscript documents to export.");
+    const combined = await buildBookExportMarkdown(repoPath, settings, docs);
     const exportDir = path.join(repoPath, BOOKTOOL_DIR, "exports");
     await fs.mkdir(exportDir, { recursive: true });
     const fileName = `${slug(settings.title)}.${format}`;
     const outPath = path.join(exportDir, fileName);
-    const combined = body.join("\n\n---\n\n");
-    await fs.writeFile(outPath, exportPlaceholder(format, settings.title, combined), "utf8");
+    await renderBookExport(format, settings.title, combined, outPath, repoPath);
     await this.appendEvent(repoPath, "book_exported", settings.currentActorId, { format, path: outPath });
     await this.commit(repoPath, `Export book as ${format.toUpperCase()}`);
     return { path: outPath };
+  }
+
+  async savePendingChanges(input: { message?: string } = {}) {
+    const repoPath = this.requireRepo();
+    const settings = await this.readSettings();
+    const pending = await this.readPendingChanges(repoPath);
+    const documentPaths = pending
+      .map((change) => change.path)
+      .filter((changePath) => settings.documents.some((doc) => doc.path === changePath));
+    if (!documentPaths.length) throw new Error("There are no pending document edits to save.");
+
+    await this.commitPaths(repoPath, input.message?.trim() || "Save manuscript edits", documentPaths);
+    const commitHash = await this.currentCommit(repoPath);
+    const versions = await this.readVersions();
+    for (const documentPath of documentPaths) {
+      const content = await fs.readFile(path.join(repoPath, documentPath), "utf8");
+      versions.unshift({
+        id: nanoid(),
+        commitHash,
+        documentPath,
+        contentHash: hashContent(content),
+        actorId: settings.currentActorId,
+        createdAt: new Date().toISOString()
+      });
+    }
+    await this.writeVersions(versions);
+    await this.appendEvent(repoPath, "pending_changes_saved", settings.currentActorId, { paths: documentPaths });
+    await this.commitPaths(repoPath, "Record saved document versions", [
+      VERSIONS_FILE,
+      EVENTS_FILE
+    ]);
+    return this.getState();
+  }
+
+  async revertPendingChanges() {
+    const repoPath = this.requireRepo();
+    const settings = await this.readSettings();
+    const pending = await this.readPendingChanges(repoPath);
+    const documentPaths = pending
+      .map((change) => change.path)
+      .filter((changePath) => settings.documents.some((doc) => doc.path === changePath));
+    if (!documentPaths.length) throw new Error("There are no pending document edits to revert.");
+    await execFileAsync("git", ["restore", "--", ...documentPaths], { cwd: repoPath });
+    await this.appendEvent(repoPath, "pending_changes_reverted", settings.currentActorId, { paths: documentPaths });
+    await this.commitPaths(repoPath, "Record reverted manuscript edits", [EVENTS_FILE]);
+    return this.getState();
   }
 
   private async processAgentQueue(repoPath: string) {
@@ -474,6 +575,7 @@ export class BookService {
       changed = true;
     }
     if (changed) {
+      await this.assertNoExternalGitChanges(repoPath);
       await this.writeAgentJobsAt(repoPath, jobs);
       await this.appendEvent(repoPath, "agent_jobs_recovered", "system", {});
       await this.commit(repoPath, "Recover interrupted agent jobs");
@@ -487,38 +589,60 @@ export class BookService {
     const providerConfig = settings.aiProviders[job.provider];
     const now = new Date().toISOString();
 
-    Object.assign(job, { status: "running", progress: 12, startedAt: now, error: undefined });
-    await this.writeAgentJobsAt(repoPath, jobs);
-
     try {
+      await this.assertNoExternalGitChanges(repoPath);
+      Object.assign(job, { status: "running", progress: 12, startedAt: now, error: undefined });
+      await this.writeAgentJobsAt(repoPath, jobs);
+      await this.appendEvent(repoPath, "agent_request_started", job.provider, { jobId, threadId: job.threadId });
+      await this.commit(repoPath, `Start agent request ${jobId}`);
+
       if (!providerConfig) throw new Error("Agent provider is not configured.");
       if (!providerConfig.enabled) throw new Error(`${job.providerName} is disabled in Settings.`);
       if (!providerConfig.command.trim()) throw new Error(`${job.providerName} has no CLI command configured.`);
 
       const document = await fs.readFile(path.join(repoPath, job.documentPath), "utf8");
-      const prompt = buildAgentPrompt({ settings, job, document });
-      const output = await runProviderCommand(repoPath, providerConfig, prompt, {
+      const prompt = buildAgentPrompt({ settings, job, document, repoPath });
+      const output = await runProviderCommand(providerConfig, job.mode, repoPath, prompt, {
         jobId: job.id,
         threadId: job.threadId,
         documentPath: job.documentPath,
+        repoPath,
         selectedText: job.selectedText ?? "",
         instruction: job.instruction
       });
       const trimmedOutput = output.trim();
-      if (!trimmedOutput) throw new Error(`${job.providerName} returned an empty response.`);
+      const allChanges = await this.readGitChanges(repoPath);
+      const changedPaths = allChanges
+        .filter((change) => !change.path.startsWith(`${BOOKTOOL_DIR}/`))
+        .map((change) => change.path);
+      const allChangedPaths = allChanges.map((change) => change.path);
+      const unauthorizedChanges =
+        job.mode === "edit" ? allChangedPaths.filter((changePath) => changePath !== job.documentPath) : allChangedPaths;
+      if (unauthorizedChanges.length) {
+        throw new Error(
+          `${job.providerName} changed files outside its authorized scope: ${unauthorizedChanges.join(", ")}`
+        );
+      }
+      const editedDocument = job.mode === "edit" && changedPaths.includes(job.documentPath);
+      if (!trimmedOutput && !editedDocument) throw new Error(`${job.providerName} returned an empty response.`);
 
-      const proposal = parseAgentProposal(trimmedOutput, job.selectedText);
-      const proposalId = proposal.id;
       const completedAt = new Date().toISOString();
 
       const threads = await this.readThreadsAt(repoPath);
       const thread = findThread(threads, job.threadId);
       thread.items.push({
         id: nanoid(),
-        type: "proposal",
+        type: "comment",
         actorId: job.provider,
-        body: proposal.rationale || `${job.providerName} proposed an edit.`,
-        proposal,
+        body: editedDocument
+          ? [
+              `${job.providerName} edited ${job.documentPath}.`,
+              "Review the pending document changes, then Save to commit them or Revert to discard them.",
+              trimmedOutput ? `\n${trimmedOutput}` : ""
+            ]
+              .filter(Boolean)
+              .join("\n\n")
+          : trimmedOutput,
         createdAt: completedAt
       });
       thread.status = "in_discussion";
@@ -532,16 +656,17 @@ export class BookService {
         progress: 100,
         completedAt,
         result: trimmedOutput,
-        proposalId,
+        changedPaths: editedDocument ? [job.documentPath] : [],
         error: undefined
       });
       await this.writeAgentJobsAt(repoPath, jobs);
       await this.appendEvent(repoPath, "agent_request_completed", job.provider, {
         jobId,
         threadId: job.threadId,
-        proposalId
+        mode: job.mode,
+        changedPaths: editedDocument ? [job.documentPath] : []
       });
-      await this.commit(repoPath, `Complete agent request ${jobId}`);
+      await this.commitPaths(repoPath, `Complete agent request ${jobId}`, [THREADS_FILE, AGENT_JOBS_FILE, EVENTS_FILE]);
     } catch (error) {
       const failedAt = new Date().toISOString();
       jobs = await this.readAgentJobsAt(repoPath);
@@ -558,7 +683,7 @@ export class BookService {
         threadId: job.threadId,
         error: errorMessage(error)
       });
-      await this.commit(repoPath, `Fail agent request ${jobId}`);
+      await this.commitPaths(repoPath, `Fail agent request ${jobId}`, [AGENT_JOBS_FILE, EVENTS_FILE]);
     }
   }
 
@@ -567,6 +692,7 @@ export class BookService {
     const settings = await this.readSettings();
     const allMarkdown = await listMarkdownFiles(repoPath);
     const known = new Set(settings.documents.map((doc) => doc.path));
+    let changed = false;
     for (const markdownPath of allMarkdown) {
       if (known.has(markdownPath)) continue;
       const content = await fs.readFile(path.join(repoPath, markdownPath), "utf8");
@@ -576,8 +702,14 @@ export class BookService {
         type: markdownPath === "summary.md" ? "summary" : "note",
         order: settings.documents.length
       });
+      changed = true;
     }
-    await this.writeSettings(settings);
+    if (changed) {
+      await this.assertNoExternalGitChanges(repoPath);
+      await this.writeSettings(settings);
+      await this.appendEvent(repoPath, "documents_refreshed", settings.currentActorId, {});
+      await this.commit(repoPath, "Refresh documents from disk");
+    }
   }
 
   private requireRepo() {
@@ -593,12 +725,62 @@ export class BookService {
     const settings = await readJson<BookSettings>(path.join(repoPath, SETTINGS_FILE));
     settings.notion ??= defaultNotionSettings();
     settings.parts ??= [];
-    settings.aiProviders = { ...defaultAiProviders(), ...(settings.aiProviders ?? {}) };
+    settings.aiProviders = normalizeAiProviders(settings.aiProviders ?? {});
     return settings;
   }
 
   private async writeSettings(settings: BookSettings) {
     await writeJson(path.join(this.requireRepo(), SETTINGS_FILE), settings);
+  }
+
+  private async describeAiProviders(settings: BookSettings): Promise<AiProviderRuntime[]> {
+    return Promise.all(
+      Object.entries(settings.aiProviders).map(async ([id, config]) => {
+        const commandPath = await resolveCommandPath(config.command);
+        const available = Boolean(commandPath);
+        return {
+          id,
+          name: formatProviderName(id),
+          enabled: config.enabled,
+          available,
+          ready: config.enabled && available,
+          command: config.command,
+          args: config.args,
+          askArgs: config.askArgs,
+          editArgs: config.editArgs,
+          commandPath,
+          recommendedArgs: defaultAiProviders()[id]?.args,
+          recommendedAskArgs: defaultAiProviders()[id]?.askArgs,
+          recommendedEditArgs: defaultAiProviders()[id]?.editArgs,
+          reason: available
+            ? config.enabled
+              ? undefined
+              : "Available but disabled. Asking or editing will enable it for this repo."
+            : `${formatProviderName(id)} CLI was not found on PATH.`
+        };
+      })
+    );
+  }
+
+  private async enableFirstPartyAiProviderConfig(providerId: string, config: AiProviderConfig): Promise<AiProviderConfig> {
+    const defaults = defaultAiProviders()[providerId];
+    if (!defaults) throw new Error("Unknown built-in provider.");
+    const commandPath = await resolveCommandPath(config.command || defaults.command);
+    if (!commandPath) throw new Error(`${formatProviderName(providerId)} CLI was not found on PATH.`);
+    return {
+      ...defaults,
+      ...config,
+      enabled: true,
+      command: commandPath,
+      args: shouldUseRecommendedProviderArgs(providerId, config.args) ? defaults.args : config.args,
+      askArgs: shouldUseRecommendedProviderArgs(providerId, config.askArgs ?? config.args)
+        ? defaults.askArgs
+        : config.askArgs ?? config.args,
+      editArgs: shouldUseRecommendedProviderArgs(providerId, config.editArgs ?? config.args)
+        ? defaults.editArgs
+        : config.editArgs ?? config.args,
+      permissions: config.permissions?.length ? config.permissions : defaults.permissions
+    };
   }
 
   private async readThreads() {
@@ -618,11 +800,19 @@ export class BookService {
   }
 
   private async readVersions() {
-    return readJson<DocumentVersion[]>(path.join(this.requireRepo(), VERSIONS_FILE), []);
+    return this.readVersionsAt(this.requireRepo());
+  }
+
+  private async readVersionsAt(repoPath: string) {
+    return readJson<DocumentVersion[]>(path.join(repoPath, VERSIONS_FILE), []);
   }
 
   private async writeVersions(versions: DocumentVersion[]) {
-    await writeJson(path.join(this.requireRepo(), VERSIONS_FILE), versions);
+    await this.writeVersionsAt(this.requireRepo(), versions);
+  }
+
+  private async writeVersionsAt(repoPath: string, versions: DocumentVersion[]) {
+    await writeJson(path.join(repoPath, VERSIONS_FILE), versions);
   }
 
   private async readAgentJobs() {
@@ -650,13 +840,67 @@ export class BookService {
     await writeJson(path.join(this.requireRepo(), LOCAL_SETTINGS_FILE), settings);
   }
 
+  private async hydrateAnchor(repoPath: string, settings: BookSettings, input: Anchor): Promise<Anchor> {
+    const document = settings.documents.find((doc) => doc.path === input.documentPath);
+    if (!document) throw new Error("Anchor document not found.");
+    const content = await fs.readFile(path.join(repoPath, document.path), "utf8");
+    const version = await this.ensureDocumentVersion(repoPath, document.path, content, settings.currentActorId);
+    const selectedText = input.selectedText?.trim();
+    const range = selectedText ? findSelectedTextRange(content, selectedText, input) : null;
+    if (selectedText && !range) {
+      throw new Error("Selected text could not be located in the markdown source.");
+    }
+    const sourceStart = range?.start ?? input.sourceStart ?? input.start;
+    const sourceEnd = range?.end ?? input.sourceEnd ?? input.end;
+    return {
+      ...input,
+      documentPath: document.path,
+      selectedText: selectedText || input.selectedText,
+      start: sourceStart,
+      end: sourceEnd,
+      sourceStart,
+      sourceEnd,
+      documentVersionId: version.id,
+      documentContentHash: version.contentHash,
+      contextBefore: range ? content.slice(Math.max(0, range.start - 160), range.start) : input.contextBefore,
+      contextAfter: range ? content.slice(range.end, Math.min(content.length, range.end + 160)) : input.contextAfter
+    };
+  }
+
+  private async ensureDocumentVersion(repoPath: string, documentPath: string, content: string, actorId: string) {
+    const commitHash = (await this.currentCommitOrNull(repoPath)) ?? "uncommitted";
+    const contentHash = hashContent(content);
+    const versions = await this.readVersionsAt(repoPath);
+    const existing = versions.find(
+      (version) =>
+        version.documentPath === documentPath &&
+        version.commitHash === commitHash &&
+        version.contentHash === contentHash
+    );
+    if (existing) return existing;
+    const version: DocumentVersion = {
+      id: nanoid(),
+      commitHash,
+      documentPath,
+      contentHash,
+      actorId,
+      createdAt: new Date().toISOString()
+    };
+    versions.unshift(version);
+    await this.writeVersionsAt(repoPath, versions);
+    return version;
+  }
+
   private async ensureLocalIgnore(repoPath: string) {
     await fs.mkdir(path.join(repoPath, BOOKTOOL_DIR), { recursive: true });
     const ignorePath = path.join(repoPath, BOOKTOOL_GITIGNORE);
     const current = (await exists(ignorePath)) ? await fs.readFile(ignorePath, "utf8") : "";
     if (!current.includes("local-settings.json")) {
+      await this.assertNoExternalGitChanges(repoPath);
       await fs.writeFile(ignorePath, `${current}${current.endsWith("\n") || !current ? "" : "\n"}local-settings.json\n`, "utf8");
+      return true;
     }
+    return false;
   }
 
   private async requireNotion() {
@@ -681,10 +925,35 @@ export class BookService {
     }
   }
 
+  private async assertNoExternalGitChanges(repoPath: string) {
+    const { stdout } = await execFileAsync("git", ["status", "--porcelain=v1", "--untracked-files=all"], {
+      cwd: repoPath
+    });
+    const changes = stdout
+      .split("\n")
+      .map((line) => line.trimEnd())
+      .filter(Boolean);
+    if (changes.length) {
+      const preview = changes.slice(0, 6).join("; ");
+      throw new Error(
+        `External git changes detected. Commit, stash, or discard them before Script Studio writes. Current changes: ${preview}`
+      );
+    }
+
+    const currentHead = await this.currentCommitOrNull(repoPath);
+    const knownHead = this.knownGitHeads.get(repoPath);
+    if (knownHead !== undefined && currentHead !== knownHead) {
+      throw new Error("The repo changed outside Script Studio since it was opened. Reload the repo before writing.");
+    }
+  }
+
   private async commit(repoPath: string, message: string) {
     await execFileAsync("git", ["add", "-A"], { cwd: repoPath });
     const { stdout } = await execFileAsync("git", ["status", "--porcelain"], { cwd: repoPath });
-    if (!stdout.trim()) return;
+    if (!stdout.trim()) {
+      await this.markKnownGitState(repoPath);
+      return;
+    }
     await execFileAsync("git", ["commit", "-m", message, "--author", "Script Studio <script-studio@local>"], {
       cwd: repoPath,
       env: {
@@ -695,20 +964,109 @@ export class BookService {
         GIT_COMMITTER_EMAIL: "script-studio@local"
       }
     });
+    await this.markKnownGitState(repoPath);
+  }
+
+  private async commitPaths(repoPath: string, message: string, relativePaths: string[]) {
+    const uniquePaths = Array.from(new Set(relativePaths));
+    if (!uniquePaths.length) return;
+    await execFileAsync("git", ["add", "--", ...uniquePaths], { cwd: repoPath });
+    try {
+      await execFileAsync("git", ["diff", "--cached", "--quiet"], { cwd: repoPath });
+      await this.markKnownGitState(repoPath);
+      return;
+    } catch {
+      // git diff --quiet exits 1 when staged changes exist.
+    }
+    await execFileAsync("git", ["commit", "-m", message, "--author", "Script Studio <script-studio@local>"], {
+      cwd: repoPath,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Script Studio",
+        GIT_AUTHOR_EMAIL: "script-studio@local",
+        GIT_COMMITTER_NAME: "Script Studio",
+        GIT_COMMITTER_EMAIL: "script-studio@local"
+      }
+    });
+    await this.markKnownGitState(repoPath);
+  }
+
+  private async readPendingChanges(repoPath: string): Promise<PendingChange[]> {
+    return (await this.readGitChanges(repoPath)).filter((change) => !change.path.startsWith(`${BOOKTOOL_DIR}/`));
+  }
+
+  private async readGitChanges(repoPath: string): Promise<PendingChange[]> {
+    const { stdout } = await execFileAsync("git", ["status", "--porcelain=v1", "--untracked-files=all"], {
+      cwd: repoPath
+    });
+    return parseGitStatus(stdout);
   }
 
   private async currentCommit(repoPath: string) {
     const { stdout } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repoPath });
     return stdout.trim();
   }
+
+  private async currentCommitOrNull(repoPath: string) {
+    try {
+      return await this.currentCommit(repoPath);
+    } catch {
+      return null;
+    }
+  }
+
+  private async markKnownGitState(repoPath: string) {
+    this.knownGitHeads.set(repoPath, await this.currentCommitOrNull(repoPath));
+  }
 }
 
-function buildAgentPrompt({ settings, job, document }: { settings: BookSettings; job: AgentJob; document: string }) {
+function buildAgentPrompt({
+  settings,
+  job,
+  document,
+  repoPath
+}: {
+  settings: BookSettings;
+  job: AgentJob;
+  document: string;
+  repoPath: string;
+}) {
   const documentContext = job.selectedText ? excerptAroundSelection(document, job.selectedText) : document.slice(0, 60_000);
+  if (job.mode === "edit") {
+    return [
+      `You are ${job.providerName}, an editing agent working in Script Studio.`,
+      `Book: ${settings.title}`,
+      `Repository: ${repoPath}`,
+      `Authorized document: ${job.documentPath}`,
+      "",
+      "The user has authorized you to edit the authorized document in this repository.",
+      "Rules:",
+      "- Edit only the authorized document path listed above.",
+      "- Do not edit .booktool files or any other manuscript files.",
+      "- Do not run git add, git commit, git restore, git checkout, or destructive cleanup commands.",
+      "- Leave your edits uncommitted. Script Studio will let the user Save or Revert after you finish.",
+      "- If no edit is needed, leave the file unchanged and explain why in your final response.",
+      "",
+      "End-user request:",
+      job.instruction,
+      "",
+      job.selectedText
+        ? ["Selected manuscript text:", job.selectedText].join("\n")
+        : "No text selection was provided; consider the full document.",
+      "",
+      job.selectedText ? "Document context:" : "Full document:",
+      documentContext
+    ].join("\n");
+  }
   return [
-    `You are ${job.providerName}, an editing agent working in Script Studio.`,
+    `You are ${job.providerName}, an assistant working in Script Studio.`,
     `Book: ${settings.title}`,
     `Document: ${job.documentPath}`,
+    "",
+    "Execution contract:",
+    "- You are answering a question, not editing the manuscript.",
+    "- Do not write files.",
+    "- Return a normal, concise answer in plain text.",
     "",
     "End-user request:",
     job.instruction,
@@ -718,21 +1076,7 @@ function buildAgentPrompt({ settings, job, document }: { settings: BookSettings;
       : "No text selection was provided; consider the full document.",
     "",
     job.selectedText ? "Document context:" : "Full document:",
-    documentContext,
-    "",
-    "Return either JSON or plain text.",
-    "Preferred JSON shape:",
-    JSON.stringify(
-      {
-        operation: job.selectedText ? "replace_selection" : "replace_document",
-        replacement: "the edited manuscript text",
-        rationale: "short explanation"
-      },
-      null,
-      2
-    ),
-    "",
-    "If you return plain text, it will be used directly as the replacement."
+    documentContext
   ].join("\n");
 }
 
@@ -746,65 +1090,120 @@ function excerptAroundSelection(document: string, selectedText: string) {
 }
 
 async function runProviderCommand(
-  cwd: string,
-  config: { command: string; args: string },
+  config: AiProviderConfig,
+  mode: AgentRequestMode,
+  repoPath: string,
   prompt: string,
   context: Record<string, string>
 ) {
   const command = config.command.trim();
-  const { args } = buildCommandArgs(config.args, prompt, context);
-  return new Promise<string>((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd,
-      env: process.env,
-      stdio: ["ignore", "pipe", "pipe"]
-    });
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    const timeout = setTimeout(() => {
-      settled = true;
-      child.kill("SIGTERM");
-      reject(new Error(`Agent command timed out after ${Math.round(AGENT_JOB_TIMEOUT_MS / 60000)} minutes.`));
-    }, AGENT_JOB_TIMEOUT_MS);
-
-    child.stdout.on("data", (chunk) => {
-      stdout = appendBounded(stdout, String(chunk));
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr = appendBounded(stderr, String(chunk));
-    });
-    child.on("error", (error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      reject(error);
-    });
-    child.on("close", (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      if (code === 0) {
-        resolve(stdout || stderr);
-      } else {
-        reject(new Error(stderr.trim() || stdout.trim() || `Agent command exited with code ${code ?? "unknown"}.`));
-      }
-    });
+  const workdir = mode === "edit" ? repoPath : await fs.mkdtemp(path.join(os.tmpdir(), "script-studio-agent-"));
+  const promptPath = path.join(workdir, "prompt.txt");
+  const contextPath = path.join(workdir, "context.json");
+  await fs.writeFile(promptPath, prompt, "utf8");
+  await fs.writeFile(contextPath, `${JSON.stringify(context, null, 2)}\n`, "utf8");
+  const outputPath = path.join(workdir, ".booktool", "agent-output.txt");
+  await fs.mkdir(path.dirname(outputPath), { recursive: true });
+  const argsText = providerArgsForMode(config, mode);
+  const { args, stdinPrompt } = buildCommandArgs(argsText, prompt, {
+    ...context,
+    promptPath,
+    contextPath,
+    outputPath,
+    repoPath,
+    workdir
   });
+  try {
+    return await new Promise<string>((resolve, reject) => {
+      const child = spawn(command, args, {
+        cwd: workdir,
+        env: {
+          ...process.env,
+          SCRIPT_STUDIO_AGENT_WORKDIR: workdir,
+          SCRIPT_STUDIO_AGENT_PROMPT_PATH: promptPath,
+          SCRIPT_STUDIO_AGENT_CONTEXT_PATH: contextPath
+        },
+        stdio: [stdinPrompt ? "pipe" : "ignore", "pipe", "pipe"]
+      });
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const timeout = setTimeout(() => {
+        settled = true;
+        child.kill("SIGTERM");
+        reject(new Error(`Agent command timed out after ${Math.round(AGENT_JOB_TIMEOUT_MS / 60000)} minutes.`));
+      }, AGENT_JOB_TIMEOUT_MS);
+
+      child.stdout?.on("data", (chunk) => {
+        stdout = appendBounded(stdout, String(chunk));
+      });
+      child.stderr?.on("data", (chunk) => {
+        stderr = appendBounded(stderr, String(chunk));
+      });
+      if (stdinPrompt) {
+        child.stdin?.end(prompt);
+      }
+      child.on("error", (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        reject(error);
+      });
+      child.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        if (code === 0) {
+          void readProviderOutput(outputPath)
+            .then((fileOutput) => resolve(fileOutput || stdout || stderr))
+            .catch(reject);
+        } else {
+          reject(new Error(stderr.trim() || stdout.trim() || `Agent command exited with code ${code ?? "unknown"}.`));
+        }
+      });
+    });
+  } finally {
+    await removeIfExists(promptPath);
+    await removeIfExists(contextPath);
+    await removeIfExists(outputPath);
+    if (mode === "ask") {
+      await fs.rm(workdir, { recursive: true, force: true });
+    }
+  }
+}
+
+function providerArgsForMode(config: AiProviderConfig, mode: AgentRequestMode) {
+  const modeArgs = mode === "edit" ? config.editArgs : config.askArgs;
+  return (modeArgs?.trim() ? modeArgs : config.args).trim();
 }
 
 function buildCommandArgs(argsText: string, prompt: string, context: Record<string, string>) {
   const tokens = splitCommandArgs(argsText);
   const replacements: Record<string, string> = { ...context, prompt };
   let usedPrompt = false;
+  let stdinPrompt = false;
   const args = tokens.map((token) =>
     token.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, key: string) => {
       if (key === "prompt") usedPrompt = true;
+      if (key === "promptStdin") {
+        usedPrompt = true;
+        stdinPrompt = true;
+        return "-";
+      }
       return replacements[key] ?? match;
     })
   );
   if (!usedPrompt) args.push(prompt);
-  return { args };
+  return { args, stdinPrompt };
+}
+
+async function readProviderOutput(outputPath: string) {
+  if (!(await exists(outputPath))) return "";
+  return fs.readFile(outputPath, "utf8");
+}
+
+async function removeIfExists(filePath: string) {
+  await fs.rm(filePath, { force: true }).catch(() => undefined);
 }
 
 function splitCommandArgs(value: string) {
@@ -853,77 +1252,137 @@ function appendBounded(current: string, next: string) {
   return combined.length > MAX_AGENT_OUTPUT_CHARS ? combined.slice(-MAX_AGENT_OUTPUT_CHARS) : combined;
 }
 
-function parseAgentProposal(output: string, selectedText?: string): Proposal {
-  const parsed = parseJsonObject(output);
-  const operation = proposalOperationFromValue(parsed?.operation, selectedText);
-  const replacement =
-    typeof parsed?.replacement === "string"
-      ? parsed.replacement
-      : typeof parsed?.text === "string"
-        ? parsed.text
-        : typeof parsed?.content === "string"
-          ? parsed.content
-          : output;
-  const rationale =
-    typeof parsed?.rationale === "string"
-      ? parsed.rationale
-      : typeof parsed?.reason === "string"
-        ? parsed.reason
-        : undefined;
-  return {
-    id: nanoid(),
-    operation,
-    replacement,
-    rationale
-  };
+function parseGitStatus(stdout: string): PendingChange[] {
+  return stdout
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter(Boolean)
+    .map((line) => {
+      const status = line.slice(0, 2).trim() || line.slice(0, 2);
+      const rawPath = line.slice(3);
+      const renamePath = rawPath.includes(" -> ") ? rawPath.split(" -> ").at(-1) ?? rawPath : rawPath;
+      return { status, path: renamePath.replace(/^"|"$/g, "") };
+    });
 }
 
-function parseJsonObject(value: string): Record<string, unknown> | null {
-  const trimmed = value.trim();
-  const candidates = [
-    trimmed,
-    trimmed.match(/```(?:json)?\s*([\s\S]*?)```/)?.[1]?.trim(),
-    trimmed.match(/\{[\s\S]*\}/)?.[0]?.trim()
-  ].filter((candidate): candidate is string => Boolean(candidate));
-  for (const candidate of candidates) {
-    try {
-      const parsed = JSON.parse(candidate);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
-    } catch {
-      // Keep trying less strict candidates.
-    }
+function findSelectedTextRange(content: string, selectedText: string, input: Anchor) {
+  const directStart = content.indexOf(selectedText);
+  if (directStart >= 0) return { start: directStart, end: directStart + selectedText.length };
+
+  const hintedStart = input.sourceStart ?? input.start;
+  const hintedEnd = input.sourceEnd ?? input.end;
+  if (
+    typeof hintedStart === "number" &&
+    typeof hintedEnd === "number" &&
+    hintedStart >= 0 &&
+    hintedEnd >= hintedStart &&
+    hintedEnd <= content.length &&
+    equivalentAnchorText(content.slice(hintedStart, hintedEnd), selectedText)
+  ) {
+    return { start: hintedStart, end: hintedEnd };
   }
+
+  const whitespaceMatch = findWhitespaceFlexibleRange(content, selectedText);
+  if (whitespaceMatch) return whitespaceMatch;
   return null;
 }
 
-function proposalOperationFromValue(value: unknown, selectedText?: string): Proposal["operation"] {
-  const allowed: Proposal["operation"][] = [
-    "replace_selection",
-    "insert_after_selection",
-    "delete_selection",
-    "replace_document"
-  ];
-  return typeof value === "string" && allowed.includes(value as Proposal["operation"])
-    ? (value as Proposal["operation"])
-    : selectedText
-      ? "replace_selection"
-      : "replace_document";
+function findWhitespaceFlexibleRange(content: string, selectedText: string) {
+  const pattern = selectedText
+    .trim()
+    .split(/\s+/)
+    .map(escapeRegExp)
+    .join("\\s+");
+  if (!pattern) return null;
+  const match = new RegExp(pattern).exec(content);
+  return match ? { start: match.index, end: match.index + match[0].length } : null;
+}
+
+function equivalentAnchorText(left: string, right: string) {
+  return normalizeAnchorText(left) === normalizeAnchorText(right);
+}
+
+function normalizeAnchorText(value: string) {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+function escapeRegExp(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function resolveAnchorRange(current: string, anchor: Anchor) {
+  const selectedText = anchor.selectedText ?? "";
+  if (!selectedText) throw new Error("Selection-based proposal has no selected text anchor.");
+
+  const sourceStart = anchor.sourceStart ?? anchor.start;
+  const sourceEnd = anchor.sourceEnd ?? anchor.end;
+  if (
+    typeof sourceStart === "number" &&
+    typeof sourceEnd === "number" &&
+    sourceStart >= 0 &&
+    sourceEnd >= sourceStart &&
+    sourceEnd <= current.length &&
+    equivalentAnchorText(current.slice(sourceStart, sourceEnd), selectedText)
+  ) {
+    return { start: sourceStart, end: sourceEnd };
+  }
+
+  const candidates = allAnchorOccurrences(current, selectedText);
+  if (!candidates.length) throw new Error("Anchored text was not found in the current document.");
+  if (!anchor.contextBefore && !anchor.contextAfter) return candidates[0];
+
+  return candidates
+    .map((candidate) => ({
+      candidate,
+      score:
+        contextScore(current.slice(Math.max(0, candidate.start - 160), candidate.start), anchor.contextBefore, "before") +
+        contextScore(current.slice(candidate.end, Math.min(current.length, candidate.end + 160)), anchor.contextAfter, "after")
+    }))
+    .sort((a, b) => b.score - a.score)[0].candidate;
+}
+
+function allAnchorOccurrences(current: string, selectedText: string) {
+  const found: Array<{ start: number; end: number }> = [];
+  let index = current.indexOf(selectedText);
+  while (index >= 0) {
+    found.push({ start: index, end: index + selectedText.length });
+    index = current.indexOf(selectedText, index + Math.max(1, selectedText.length));
+  }
+  if (found.length) return found;
+  const match = findWhitespaceFlexibleRange(current, selectedText);
+  return match ? [match] : [];
+}
+
+function contextScore(actual: string, expected: string | undefined, side: "before" | "after") {
+  if (!expected) return 0;
+  const normalizedActual = normalizeAnchorText(actual);
+  const normalizedExpected = normalizeAnchorText(expected);
+  if (!normalizedActual || !normalizedExpected) return 0;
+  if (side === "before" && normalizedActual.endsWith(normalizedExpected)) return normalizedExpected.length;
+  if (side === "after" && normalizedActual.startsWith(normalizedExpected)) return normalizedExpected.length;
+  let score = 0;
+  const max = Math.min(normalizedActual.length, normalizedExpected.length);
+  for (let length = 1; length <= max; length += 1) {
+    const actualSlice =
+      side === "before" ? normalizedActual.slice(normalizedActual.length - length) : normalizedActual.slice(0, length);
+    const expectedSlice =
+      side === "before" ? normalizedExpected.slice(normalizedExpected.length - length) : normalizedExpected.slice(0, length);
+    if (actualSlice === expectedSlice) score = length;
+  }
+  return score;
 }
 
 function applyProposal(current: string, anchor: Anchor, proposal: Proposal) {
   if (proposal.operation === "replace_document") return proposal.replacement ?? "";
-  const selectedText = anchor.selectedText ?? "";
-  if (!selectedText) throw new Error("Selection-based proposal has no selected text anchor.");
-  const index = current.indexOf(selectedText);
-  if (index < 0) throw new Error("Anchored text was not found in the current document.");
+  const range = resolveAnchorRange(current, anchor);
   if (proposal.operation === "replace_selection") {
-    return `${current.slice(0, index)}${proposal.replacement ?? ""}${current.slice(index + selectedText.length)}`;
+    return `${current.slice(0, range.start)}${proposal.replacement ?? ""}${current.slice(range.end)}`;
   }
   if (proposal.operation === "insert_after_selection") {
-    return `${current.slice(0, index + selectedText.length)}${proposal.replacement ?? ""}${current.slice(index + selectedText.length)}`;
+    return `${current.slice(0, range.end)}${proposal.replacement ?? ""}${current.slice(range.end)}`;
   }
   if (proposal.operation === "delete_selection") {
-    return `${current.slice(0, index)}${current.slice(index + selectedText.length)}`;
+    return `${current.slice(0, range.start)}${current.slice(range.end)}`;
   }
   return current;
 }
@@ -962,11 +1421,80 @@ function ownerActor(): Actor {
   };
 }
 
-function defaultAiProviders() {
+const CODEX_ASK_ARGS =
+  "--ask-for-approval never --sandbox read-only exec --ephemeral --skip-git-repo-check -o {outputPath} {promptStdin}";
+const CODEX_EDIT_ARGS =
+  "--ask-for-approval never --sandbox workspace-write --cd {repoPath} exec --ephemeral --skip-git-repo-check -o {outputPath} {promptStdin}";
+const CLAUDE_ASK_ARGS = "-p --no-session-persistence --permission-mode default --output-format text {prompt}";
+const CLAUDE_EDIT_ARGS = "-p --no-session-persistence --permission-mode acceptEdits --output-format text {prompt}";
+
+function defaultAiProviders(): Record<string, AiProviderConfig> {
   return {
-    codexCli: { enabled: false, command: "codex", args: "exec {prompt}", permissions: ["comment", "propose"] },
-    claudeCode: { enabled: false, command: "claude", args: "-p {prompt}", permissions: ["comment", "propose"] }
+    codexCli: {
+      enabled: false,
+      command: "codex",
+      args: CODEX_ASK_ARGS,
+      askArgs: CODEX_ASK_ARGS,
+      editArgs: CODEX_EDIT_ARGS,
+      permissions: ["comment", "propose"]
+    },
+    claudeCode: {
+      enabled: false,
+      command: "claude",
+      args: CLAUDE_ASK_ARGS,
+      askArgs: CLAUDE_ASK_ARGS,
+      editArgs: CLAUDE_EDIT_ARGS,
+      permissions: ["comment", "propose"]
+    }
   };
+}
+
+function normalizeAiProviders(configured: Record<string, AiProviderConfig>) {
+  const defaults = defaultAiProviders();
+  const providers: Record<string, AiProviderConfig> = { ...defaults, ...configured };
+  for (const [id, config] of Object.entries(providers)) {
+    providers[id] = {
+      ...(defaults[id] ?? { enabled: false, command: id, args: "{prompt}", permissions: ["comment", "propose"] }),
+      ...config,
+      args: shouldUseRecommendedProviderArgs(id, config.args) ? (defaults[id]?.args ?? config.args) : config.args,
+      askArgs: shouldUseRecommendedProviderArgs(id, config.askArgs ?? config.args)
+        ? defaults[id]?.askArgs
+        : config.askArgs ?? config.args,
+      editArgs: shouldUseRecommendedProviderArgs(id, config.editArgs ?? config.args)
+        ? defaults[id]?.editArgs
+        : config.editArgs ?? config.args,
+      permissions: config.permissions?.length ? config.permissions : ["comment", "propose"]
+    };
+  }
+  return providers;
+}
+
+function shouldUseRecommendedProviderArgs(providerId: string, args: string | undefined) {
+  const trimmed = args?.trim() ?? "";
+  if (!trimmed) return true;
+  if (providerId === "codexCli") {
+    return (
+      trimmed === "exec {prompt}" ||
+      trimmed === CODEX_ASK_ARGS ||
+      trimmed === CODEX_EDIT_ARGS ||
+      trimmed ===
+        "exec --ephemeral --skip-git-repo-check --sandbox read-only --ask-for-approval never --output-schema {schemaPath} -o {outputPath} {promptStdin}" ||
+      trimmed ===
+        "--ask-for-approval never exec --ephemeral --skip-git-repo-check --sandbox read-only --output-schema {schemaPath} -o {outputPath} {promptStdin}" ||
+      trimmed.includes("--output-schema") ||
+      trimmed.includes("{schemaPath}")
+    );
+  }
+  if (providerId === "claudeCode") {
+    return (
+      trimmed === "-p {prompt}" ||
+      trimmed === CLAUDE_ASK_ARGS ||
+      trimmed === CLAUDE_EDIT_ARGS ||
+      trimmed.includes("--json-schema") ||
+      trimmed.includes("{jsonSchema}")
+    );
+  }
+  return false;
 }
 
 function formatProviderName(id: string) {
@@ -1076,6 +1604,109 @@ function inferTitle(markdownPath: string, content: string) {
   return heading ?? path.basename(markdownPath, ".md");
 }
 
+function orderedBookDocuments(settings: BookSettings) {
+  const chapters = settings.documents.filter((doc) => doc.type === "chapter");
+  if (!chapters.length) {
+    return settings.documents.filter((doc) => doc.type !== "note").sort(sortDocumentMeta);
+  }
+
+  const partIds = new Set((settings.parts ?? []).map((part) => part.id));
+  const ordered: DocumentMeta[] = [];
+  for (const part of (settings.parts ?? []).slice().sort((a, b) => a.order - b.order || a.title.localeCompare(b.title))) {
+    ordered.push(...chapters.filter((doc) => doc.partId === part.id).sort(sortDocumentMeta));
+  }
+  ordered.push(...chapters.filter((doc) => !doc.partId || !partIds.has(doc.partId)).sort(sortDocumentMeta));
+  return ordered;
+}
+
+function sortDocumentMeta(a: DocumentMeta, b: DocumentMeta) {
+  return a.order - b.order || a.title.localeCompare(b.title) || a.path.localeCompare(b.path);
+}
+
+async function buildBookExportMarkdown(repoPath: string, settings: BookSettings, docs: DocumentMeta[]) {
+  const chaptersByPart = new Map<string | undefined, DocumentMeta[]>();
+  for (const doc of docs) {
+    const key = doc.type === "chapter" ? doc.partId : undefined;
+    chaptersByPart.set(key, [...(chaptersByPart.get(key) ?? []), doc]);
+  }
+
+  const chunks = [`---\ntitle: ${JSON.stringify(settings.title)}\n---`];
+  const parts = (settings.parts ?? []).slice().sort((a, b) => a.order - b.order || a.title.localeCompare(b.title));
+  const hasPartStructure = parts.some((part) => chaptersByPart.has(part.id));
+
+  if (hasPartStructure) {
+    for (const part of parts) {
+      const partDocs = chaptersByPart.get(part.id) ?? [];
+      if (!partDocs.length) continue;
+      chunks.push(`# ${part.title}`);
+      for (const doc of partDocs) {
+        chunks.push(ensureMarkdownTitle(await fs.readFile(path.join(repoPath, doc.path), "utf8"), doc.title));
+      }
+    }
+    for (const doc of chaptersByPart.get(undefined) ?? []) {
+      chunks.push(ensureMarkdownTitle(await fs.readFile(path.join(repoPath, doc.path), "utf8"), doc.title));
+    }
+  } else {
+    for (const doc of docs) {
+      chunks.push(ensureMarkdownTitle(await fs.readFile(path.join(repoPath, doc.path), "utf8"), doc.title));
+    }
+  }
+
+  return chunks.join("\n\n\\pagebreak\n\n");
+}
+
+async function renderBookExport(
+  format: "pdf" | "docx" | "epub",
+  title: string,
+  markdown: string,
+  outPath: string,
+  cwd: string
+) {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "script-studio-export-"));
+  const inputPath = path.join(tempDir, "book.md");
+  await fs.writeFile(inputPath, markdown, "utf8");
+  try {
+    const args = [inputPath, "--metadata", `title=${title}`, "-o", outPath];
+    if (format === "pdf" && (await commandExists("typst"))) {
+      args.splice(args.length - 2, 0, "--pdf-engine=typst");
+    }
+    await execFileAsync("pandoc", args, { cwd });
+    const stat = await fs.stat(outPath);
+    if (!stat.size) throw new Error(`Pandoc created an empty ${format.toUpperCase()} export.`);
+  } catch (error) {
+    throw new Error(`Failed to export ${format.toUpperCase()} with Pandoc: ${errorMessage(error)}`);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+async function commandExists(command: string) {
+  try {
+    await execFileAsync(command, ["--version"]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveCommandPath(command: string) {
+  const trimmed = command.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.includes(path.sep) || path.isAbsolute(trimmed)) {
+    return (await exists(trimmed)) ? trimmed : undefined;
+  }
+  try {
+    const lookupCommand = process.platform === "win32" ? "where" : "which";
+    const { stdout } = await execFileAsync(lookupCommand, [trimmed]);
+    return stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find(Boolean);
+  } catch {
+    return undefined;
+  }
+}
+
 async function exists(filePath: string) {
   try {
     await fs.access(filePath);
@@ -1104,15 +1735,4 @@ function hashContent(content: string) {
 
 function slug(value: string) {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "") || "book";
-}
-
-function exportPlaceholder(format: string, title: string, markdown: string) {
-  return [
-    `Script Studio ${format.toUpperCase()} export placeholder`,
-    `Title: ${title}`,
-    "",
-    "Install a production renderer such as Pandoc to replace this V1 stub with binary output.",
-    "",
-    markdown
-  ].join("\n");
 }

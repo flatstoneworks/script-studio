@@ -2,12 +2,15 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { marked } from "marked";
 import {
+  ArrowDown,
+  ArrowUp,
   Bell,
   BookOpen,
   Bot,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   CheckCircle2,
   Clock,
   Cloud,
@@ -24,11 +27,15 @@ import {
   Moon,
   PanelLeftClose,
   PanelRightClose,
+  Pencil,
+  RotateCcw,
+  Save,
   Search,
   Settings,
   Sparkles,
   Sun,
   Terminal,
+  Trash2,
   Upload,
   X,
   XCircle
@@ -39,6 +46,7 @@ type DocumentType = "summary" | "chapter" | "note";
 type Status = "open" | "in_discussion" | "accepted" | "rejected" | "resolved" | "superseded" | "stale";
 type Operation = "replace_selection" | "insert_after_selection" | "delete_selection" | "replace_document";
 type AgentJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+type AgentRequestMode = "ask" | "edit";
 
 interface DocumentMeta {
   path: string;
@@ -61,6 +69,14 @@ interface Anchor {
   type: "selection" | "block" | "document" | "proposal";
   documentPath: string;
   selectedText?: string;
+  start?: number;
+  end?: number;
+  sourceStart?: number;
+  sourceEnd?: number;
+  documentVersionId?: string;
+  documentContentHash?: string;
+  contextBefore?: string;
+  contextAfter?: string;
 }
 
 interface Proposal {
@@ -106,6 +122,7 @@ interface AgentJob {
   threadId: string;
   documentPath: string;
   instruction: string;
+  mode: AgentRequestMode;
   selectedText?: string;
   status: AgentJobStatus;
   progress: number;
@@ -115,14 +132,40 @@ interface AgentJob {
   error?: string;
   result?: string;
   proposalId?: string;
+  changedPaths?: string[];
   command?: string;
+}
+
+interface AiProviderRuntime {
+  id: string;
+  name: string;
+  enabled: boolean;
+  available: boolean;
+  ready: boolean;
+  command: string;
+  args: string;
+  askArgs?: string;
+  editArgs?: string;
+  commandPath?: string;
+  recommendedArgs?: string;
+  recommendedAskArgs?: string;
+  recommendedEditArgs?: string;
+  reason?: string;
+}
+
+interface PendingChange {
+  path: string;
+  status: string;
 }
 
 interface SettingsState {
   title: string;
   currentActorId: string;
   actors: Array<{ id: string; name: string; type: string; permissions: string[] }>;
-  aiProviders: Record<string, { enabled: boolean; command: string; args: string; permissions: string[] }>;
+  aiProviders: Record<
+    string,
+    { enabled: boolean; command: string; args: string; askArgs?: string; editArgs?: string; permissions: string[] }
+  >;
   notion?: {
     enabled: boolean;
     parentPageId: string;
@@ -141,10 +184,12 @@ interface BookState {
   threads: Thread[];
   versions: Version[];
   agentJobs: AgentJob[];
+  pendingChanges: PendingChange[];
   integrations: {
     notion: {
       hasToken: boolean;
     };
+    aiProviders: AiProviderRuntime[];
   };
 }
 
@@ -163,6 +208,10 @@ interface AgentOption {
   id: string;
   name: string;
   enabled: boolean;
+  configured: boolean;
+  available: boolean;
+  ready: boolean;
+  reason?: string;
 }
 
 interface DocumentHighlight {
@@ -284,7 +333,10 @@ function App() {
     }
   }, [focusedThreadId, visibleThreads]);
 
-  const agentOptions = React.useMemo(() => buildAgentOptions(state?.settings), [state?.settings]);
+  const agentOptions = React.useMemo(
+    () => buildAgentOptions(state?.integrations.aiProviders, state?.settings),
+    [state?.integrations.aiProviders, state?.settings]
+  );
   const actorNameById = React.useMemo(() => {
     const entries: Array<[string, string]> = (state?.settings.actors ?? []).map((actor) => [actor.id, actor.name]);
     for (const [id] of Object.entries(state?.settings.aiProviders ?? {})) {
@@ -293,6 +345,9 @@ function App() {
     return new Map(entries);
   }, [state?.settings.actors, state?.settings.aiProviders]);
   const hasActiveAgentJobs = state?.agentJobs.some((job) => isAgentJobActive(job.status)) ?? false;
+  const pendingDocumentChanges =
+    state?.pendingChanges.filter((change) => state.settings.documents.some((doc) => doc.path === change.path)) ?? [];
+  const hasPendingDocumentChanges = pendingDocumentChanges.length > 0;
 
   React.useEffect(() => {
     if (!state || !hasActiveAgentJobs) return;
@@ -325,18 +380,18 @@ function App() {
 
   const sidebarGroups = React.useMemo(() => {
     if (!state) return { summaries: [], parts: [], unpartedChapters: [], notes: [] };
-    const summaries = state.documents.filter((doc) => doc.type === "summary");
-    const notes = state.documents.filter((doc) => doc.type === "note");
+    const summaries = state.documents.filter((doc) => doc.type === "summary").sort(sortDocuments);
+    const notes = state.documents.filter((doc) => doc.type === "note").sort(sortDocuments);
     const chapters = state.documents.filter((doc) => doc.type === "chapter");
     const parts = (state.settings.parts ?? [])
       .slice()
       .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title))
       .map((part) => ({
         ...part,
-        chapters: chapters.filter((doc) => doc.partId === part.id).sort((a, b) => a.order - b.order)
+        chapters: chapters.filter((doc) => doc.partId === part.id).sort(sortDocuments)
       }));
     const knownPartIds = new Set(parts.map((part) => part.id));
-    const unpartedChapters = chapters.filter((doc) => !doc.partId || !knownPartIds.has(doc.partId)).sort((a, b) => a.order - b.order);
+    const unpartedChapters = chapters.filter((doc) => !doc.partId || !knownPartIds.has(doc.partId)).sort(sortDocuments);
     return { summaries, parts, unpartedChapters, notes };
   }, [state]);
 
@@ -468,6 +523,33 @@ function App() {
     }
   }
 
+  async function movePart(partId: string, direction: -1 | 1) {
+    if (!state) return;
+    const parts = reorderById(state.settings.parts ?? [], partId, direction);
+    if (!parts) return;
+    await saveSettingsWithSidebarOrder({ ...state.settings, parts });
+  }
+
+  async function moveDocument(path: string, direction: -1 | 1) {
+    if (!state) return;
+    const documents = reorderDocumentByPath(state.settings.documents, path, direction);
+    if (!documents) return;
+    await saveSettingsWithSidebarOrder({ ...state.settings, documents });
+  }
+
+  async function saveSettingsWithSidebarOrder(nextSettings: SettingsState) {
+    try {
+      await load(
+        await api.request<BookState>("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify(normalizeSidebarOrder(nextSettings))
+        })
+      );
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
   async function submitThread() {
     const requestBody = body.trim();
     const anchorText = selectedText.trim();
@@ -504,7 +586,31 @@ function App() {
     }
   }
 
-  async function askAgent(thread: Thread, agent: AgentOption) {
+  async function submitHumanProposal(thread: Thread, input: { operation: Operation; replacement?: string; rationale?: string }) {
+    const rationale = input.rationale?.trim();
+    try {
+      await load(
+        await api.request<BookState>(`/api/threads/${thread.id}/items`, {
+          method: "POST",
+          body: JSON.stringify({
+            type: "proposal",
+            body: rationale || "Human edit proposal",
+            proposal: {
+              id: createProposalId(),
+              operation: input.operation,
+              replacement: input.replacement,
+              rationale
+            }
+          })
+        })
+      );
+      setFocusedThreadId(thread.id);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  async function askAgent(thread: Thread, agent: AgentOption, mode: AgentRequestMode) {
     const request = thread.items.find((item) => item.type === "comment" || item.type === "question") ?? thread.items[0];
     try {
       await load(
@@ -515,11 +621,35 @@ function App() {
             documentPath: thread.documentPath,
             selectedText: thread.anchor.selectedText,
             instruction: request?.body ?? "",
-            provider: agent.id
+            provider: agent.id,
+            mode
           })
         })
       );
       setFocusedThreadId(thread.id);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  async function savePendingChanges() {
+    try {
+      await load(
+        await api.request<BookState>("/api/changes/save", {
+          method: "POST",
+          body: JSON.stringify({ message: "Save manuscript edits" })
+        })
+      );
+      setError("Pending manuscript edits saved.");
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  async function revertPendingChanges() {
+    try {
+      await load(await api.request<BookState>("/api/changes/revert", { method: "POST" }));
+      setError("Pending manuscript edits reverted.");
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -658,6 +788,19 @@ function App() {
     });
   }
 
+  function forgetRecentRepo(path: string) {
+    setRecentRepos((current) => {
+      const next = current.filter((item) => item !== path);
+      localStorage.setItem(RECENT_REPOS_KEY, JSON.stringify(next));
+      return next;
+    });
+  }
+
+  function clearRecentRepos() {
+    localStorage.setItem(RECENT_REPOS_KEY, JSON.stringify([]));
+    setRecentRepos([]);
+  }
+
   if (!state) {
     return (
       <main className="welcome-shell">
@@ -734,11 +877,27 @@ function App() {
                   </div>
                   {recentRepos.length > 0 && (
                     <div className="recent-repos">
-                      <small>Recent repos</small>
-                      {recentRepos.map((path) => (
-                        <button key={path} onClick={() => openRepoAt(path)}>
-                          {path}
+                      <div className="recent-repos-head">
+                        <small>Recent repos</small>
+                        <button className="icon-button" onClick={clearRecentRepos} title="Clear recent repos" aria-label="Clear recent repos">
+                          <Trash2 size={13} />
                         </button>
+                      </div>
+                      {recentRepos.map((path) => (
+                        <div className="recent-repo-row" key={path}>
+                          <button onClick={() => openRepoAt(path)}>{path}</button>
+                          <button
+                            className="icon-button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              forgetRecentRepo(path);
+                            }}
+                            title="Remove from recent repos"
+                            aria-label="Remove from recent repos"
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
                       ))}
                     </div>
                   )}
@@ -781,6 +940,7 @@ function App() {
               documents={sidebarGroups.summaries}
               activePath={activeDoc?.path}
               setActivePath={setActiveDocument}
+              moveDocument={moveDocument}
               showDocumentHover={showDocumentHover}
               hideDocumentHover={() => setHoveredDocument(null)}
             />
@@ -788,12 +948,15 @@ function App() {
               const partIsActive = part.chapters.some((doc) => doc.path === activeDoc?.path);
               return (
                 <section className="part-group" key={part.id}>
-                  <button className={partIsActive ? "active part-heading" : "part-heading"} onClick={() => togglePart(part)}>
-                    <Folder size={17} />
-                    <span>{part.title}</span>
-                    <small>{part.chapters.length}</small>
-                    {part.collapsed ? <ChevronRight size={15} /> : <ChevronDown size={15} />}
-                  </button>
+                  <div className="part-row">
+                    <button className={partIsActive ? "active part-heading" : "part-heading"} onClick={() => togglePart(part)}>
+                      <Folder size={17} />
+                      <span>{part.title}</span>
+                      <small>{part.chapters.length}</small>
+                      {part.collapsed ? <ChevronRight size={15} /> : <ChevronDown size={15} />}
+                    </button>
+                    <ReorderControls moveUp={() => movePart(part.id, -1)} moveDown={() => movePart(part.id, 1)} />
+                  </div>
                   {!part.collapsed && (
                     <div className="part-documents">
                       {part.chapters.map((doc) => (
@@ -802,6 +965,7 @@ function App() {
                           doc={doc}
                           activePath={activeDoc?.path}
                           setActivePath={setActiveDocument}
+                          moveDocument={moveDocument}
                           showDocumentHover={showDocumentHover}
                           hideDocumentHover={() => setHoveredDocument(null)}
                         />
@@ -816,6 +980,7 @@ function App() {
               documents={sidebarGroups.unpartedChapters}
               activePath={activeDoc?.path}
               setActivePath={setActiveDocument}
+              moveDocument={moveDocument}
               showDocumentHover={showDocumentHover}
               hideDocumentHover={() => setHoveredDocument(null)}
             />
@@ -824,6 +989,7 @@ function App() {
               documents={sidebarGroups.notes}
               activePath={activeDoc?.path}
               setActivePath={setActiveDocument}
+              moveDocument={moveDocument}
               showDocumentHover={showDocumentHover}
               hideDocumentHover={() => setHoveredDocument(null)}
             />
@@ -857,7 +1023,7 @@ function App() {
             <span>{settingsOpen ? state.settings.title : activeDoc?.path}</span>
           </div>
           <div className="topbar-actions">
-            {!settingsOpen && <VersionChip versions={state.versions} documentPath={activeDoc?.path} />}
+            {!settingsOpen && <VersionHistoryDropdown versions={state.versions} documentPath={activeDoc?.path} />}
             <AgentNotifications
               jobs={state.agentJobs}
               focusJob={(job) => {
@@ -885,11 +1051,15 @@ function App() {
               </button>
             </div>
           )}
+          {pendingDocumentChanges.length > 0 && (
+            <PendingChangesBanner changes={pendingDocumentChanges} saveChanges={savePendingChanges} revertChanges={revertPendingChanges} />
+          )}
           {error && <div className="notice">{error}</div>}
           {settingsOpen ? (
             <SettingsPanel
               activeDoc={activeDoc}
               settings={state.settings}
+              aiProviderRuntime={state.integrations.aiProviders}
               hasNotionToken={state.integrations.notion.hasToken}
               exportBook={exportBook}
               updateSettings={updateSettings}
@@ -943,8 +1113,10 @@ function App() {
                 focused={thread.id === focusedThreadId}
                 agentOptions={agentOptions}
                 agentJobs={state.agentJobs.filter((job) => job.threadId === thread.id)}
+                blockedByPendingChanges={hasPendingDocumentChanges}
                 actorNameById={actorNameById}
                 askAgent={askAgent}
+                submitHumanProposal={submitHumanProposal}
                 focus={() => setFocusedThreadId(thread.id)}
                 setStatus={setStatus}
                 acceptProposal={acceptProposal}
@@ -966,12 +1138,70 @@ function App() {
   );
 }
 
-function VersionChip({ versions, documentPath }: { versions: Version[]; documentPath?: string }) {
-  const latest = versions.find((version) => version.documentPath === documentPath);
+function VersionHistoryDropdown({ versions, documentPath }: { versions: Version[]; documentPath?: string }) {
+  const [open, setOpen] = React.useState(false);
+  const documentVersions = versions
+    .filter((version) => version.documentPath === documentPath)
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  const latest = documentVersions[0];
   return (
-    <div className="version-chip">
-      <History size={15} />
-      <span>{latest ? latest.commitHash.slice(0, 7) : "draft"}</span>
+    <div className="version-history">
+      <button className="version-history-button" onClick={() => setOpen(!open)} title="Document version history">
+        <History size={15} />
+        <span>{latest ? latest.commitHash.slice(0, 7) : "draft"}</span>
+        {open ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+      </button>
+      {open && (
+        <>
+          <button className="version-history-scrim" onClick={() => setOpen(false)} aria-label="Close version history" />
+          <div className="version-history-menu">
+            <div className="version-history-head">
+              <strong>Versions</strong>
+              <small>{documentVersions.length || "draft"}</small>
+            </div>
+            {documentVersions.length === 0 ? (
+              <div className="version-history-empty">No committed versions</div>
+            ) : (
+              documentVersions.map((version) => (
+                <div className="version-history-row" key={version.id}>
+                  <strong>{version.commitHash.slice(0, 7)}</strong>
+                  <span>{formatTime(version.createdAt)}</span>
+                  {version.proposalId && <small>proposal {version.proposalId.slice(0, 7)}</small>}
+                </div>
+              ))
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function PendingChangesBanner({
+  changes,
+  saveChanges,
+  revertChanges
+}: {
+  changes: PendingChange[];
+  saveChanges: () => void;
+  revertChanges: () => void;
+}) {
+  const label =
+    changes.length === 1 ? `${changes[0].path} has pending edits` : `${changes.length} documents have pending edits`;
+  return (
+    <div className="pending-changes-banner">
+      <div>
+        <strong>{label}</strong>
+        <span>{changes.map((change) => `${change.status} ${change.path}`).join(", ")}</span>
+      </div>
+      <div className="pending-changes-actions">
+        <button onClick={saveChanges}>
+          <Save size={15} /> Save
+        </button>
+        <button className="secondary" onClick={revertChanges}>
+          <RotateCcw size={15} /> Revert
+        </button>
+      </div>
     </div>
   );
 }
@@ -1135,6 +1365,7 @@ function DocumentGroup({
   documents,
   activePath,
   setActivePath,
+  moveDocument,
   showDocumentHover,
   hideDocumentHover
 }: {
@@ -1142,6 +1373,7 @@ function DocumentGroup({
   documents: DocumentMeta[];
   activePath?: string;
   setActivePath: (path: string) => void;
+  moveDocument: (path: string, direction: -1 | 1) => void;
   showDocumentHover: (doc: DocumentMeta, event: React.SyntheticEvent<HTMLElement>) => void;
   hideDocumentHover: () => void;
 }) {
@@ -1155,6 +1387,7 @@ function DocumentGroup({
           doc={doc}
           activePath={activePath}
           setActivePath={setActivePath}
+          moveDocument={moveDocument}
           showDocumentHover={showDocumentHover}
           hideDocumentHover={hideDocumentHover}
         />
@@ -1167,29 +1400,62 @@ function DocumentButton({
   doc,
   activePath,
   setActivePath,
+  moveDocument,
   showDocumentHover,
   hideDocumentHover
 }: {
   doc: DocumentMeta;
   activePath?: string;
   setActivePath: (path: string) => void;
+  moveDocument: (path: string, direction: -1 | 1) => void;
   showDocumentHover: (doc: DocumentMeta, event: React.SyntheticEvent<HTMLElement>) => void;
   hideDocumentHover: () => void;
 }) {
   const Icon = doc.type === "summary" ? Library : doc.type === "chapter" ? BookOpen : FileText;
   return (
-    <button
-      className={`${doc.path === activePath ? "active " : ""}document-button document-${doc.type}`}
-      onClick={() => setActivePath(doc.path)}
-      onMouseEnter={(event) => showDocumentHover(doc, event)}
-      onMouseLeave={hideDocumentHover}
-      onFocus={(event) => showDocumentHover(doc, event)}
-      onBlur={hideDocumentHover}
-    >
-      {doc.type !== "chapter" && <Icon className="document-icon" size={17} />}
-      {doc.type === "chapter" && <span className="chapter-number">{doc.order + 1}</span>}
-      <span className="document-title">{doc.title}</span>
-    </button>
+    <div className="document-row" onMouseLeave={hideDocumentHover}>
+      <button
+        className={`${doc.path === activePath ? "active " : ""}document-button document-${doc.type}`}
+        onClick={() => setActivePath(doc.path)}
+        onMouseEnter={(event) => showDocumentHover(doc, event)}
+        onFocus={(event) => showDocumentHover(doc, event)}
+        onBlur={hideDocumentHover}
+      >
+        {doc.type !== "chapter" && <Icon className="document-icon" size={17} />}
+        {doc.type === "chapter" && <span className="chapter-number">{doc.order + 1}</span>}
+        <span className="document-title">{doc.title}</span>
+      </button>
+      <ReorderControls moveUp={() => moveDocument(doc.path, -1)} moveDown={() => moveDocument(doc.path, 1)} />
+    </div>
+  );
+}
+
+function ReorderControls({ moveUp, moveDown }: { moveUp: () => void; moveDown: () => void }) {
+  return (
+    <div className="reorder-controls">
+      <button
+        className="icon-button"
+        onClick={(event) => {
+          event.stopPropagation();
+          moveUp();
+        }}
+        title="Move up"
+        aria-label="Move up"
+      >
+        <ArrowUp size={12} />
+      </button>
+      <button
+        className="icon-button"
+        onClick={(event) => {
+          event.stopPropagation();
+          moveDown();
+        }}
+        title="Move down"
+        aria-label="Move down"
+      >
+        <ArrowDown size={12} />
+      </button>
+    </div>
   );
 }
 
@@ -1209,8 +1475,10 @@ function ThreadCard({
   focused,
   agentOptions,
   agentJobs,
+  blockedByPendingChanges,
   actorNameById,
   askAgent,
+  submitHumanProposal,
   focus,
   setStatus,
   acceptProposal
@@ -1219,12 +1487,18 @@ function ThreadCard({
   focused: boolean;
   agentOptions: AgentOption[];
   agentJobs: AgentJob[];
+  blockedByPendingChanges: boolean;
   actorNameById: Map<string, string>;
-  askAgent: (thread: Thread, agent: AgentOption) => void;
+  askAgent: (thread: Thread, agent: AgentOption, mode: AgentRequestMode) => void;
+  submitHumanProposal: (thread: Thread, input: { operation: Operation; replacement?: string; rationale?: string }) => void;
   focus: () => void;
   setStatus: (thread: Thread, status: Status) => void;
   acceptProposal: (thread: Thread, proposal: Proposal) => void;
 }) {
+  const [composerOpen, setComposerOpen] = React.useState(false);
+  const [operation, setOperation] = React.useState<Operation>(thread.anchor.selectedText ? "replace_selection" : "replace_document");
+  const [replacement, setReplacement] = React.useState("");
+  const [rationale, setRationale] = React.useState("");
   const requestItem = thread.items.find((item) => item.type === "comment" || item.type === "question") ?? thread.items[0];
   const proposalItems = thread.items.filter((item): item is ThreadItem & { proposal: Proposal } => Boolean(item.proposal));
   const agentRequestItems = thread.items.filter((item) => item.type === "ai_request");
@@ -1251,22 +1525,81 @@ function ThreadCard({
         {agentOptions.map((agent) => {
           const latestJob = latestJobByProvider.get(agent.id);
           const jobActive = latestJob ? isAgentJobActive(latestJob.status) : false;
+          const disabled = jobActive || !agent.available || blockedByPendingChanges;
           return (
-            <button
-              key={agent.id}
-              className="agent-button"
-              disabled={jobActive}
-              title={agent.enabled ? `Ask ${agent.name}` : `${agent.name} is disabled in Settings`}
-              onClick={(event) => {
-                event.stopPropagation();
-                askAgent(thread, agent);
-              }}
-            >
-              {jobActive ? <Loader2 size={14} className="spin-icon" /> : <Sparkles size={14} />}
-              <span>{agentButtonLabel(agent, latestJob, requestedAgentNames.has(agent.name))}</span>
-            </button>
+            <div className="agent-action-pair" key={agent.id}>
+              <button
+                className="agent-button"
+                disabled={disabled}
+                title={agentButtonTitle(agent, "ask", blockedByPendingChanges)}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  askAgent(thread, agent, "ask");
+                }}
+              >
+                {jobActive ? <Loader2 size={14} className="spin-icon" /> : <Sparkles size={14} />}
+                <span>{agentButtonLabel(agent, latestJob, requestedAgentNames.has(agent.name), "ask")}</span>
+              </button>
+              <button
+                className="agent-button edit-agent-button"
+                disabled={disabled}
+                title={agentButtonTitle(agent, "edit", blockedByPendingChanges)}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  askAgent(thread, agent, "edit");
+                }}
+              >
+                {jobActive ? <Loader2 size={14} className="spin-icon" /> : <Pencil size={14} />}
+                <span>{agentButtonLabel(agent, latestJob, requestedAgentNames.has(agent.name), "edit")}</span>
+              </button>
+            </div>
           );
         })}
+      </div>
+      <div className="human-proposal">
+        <button
+          className="secondary"
+          onClick={(event) => {
+            event.stopPropagation();
+            setComposerOpen(!composerOpen);
+          }}
+        >
+          Propose edit
+        </button>
+        {composerOpen && (
+          <div className="human-proposal-composer" onClick={(event) => event.stopPropagation()}>
+            <select value={operation} onChange={(event) => setOperation(event.target.value as Operation)}>
+              {thread.anchor.selectedText && <option value="replace_selection">Replace selection</option>}
+              {thread.anchor.selectedText && <option value="insert_after_selection">Insert after selection</option>}
+              {thread.anchor.selectedText && <option value="delete_selection">Delete selection</option>}
+              <option value="replace_document">Replace document</option>
+            </select>
+            {operation !== "delete_selection" && (
+              <textarea value={replacement} onChange={(event) => setReplacement(event.target.value)} placeholder="Replacement text" />
+            )}
+            <input value={rationale} onChange={(event) => setRationale(event.target.value)} placeholder="Rationale" />
+            <div className="thread-actions">
+              <button
+                disabled={operation !== "delete_selection" && !replacement.trim()}
+                onClick={() => {
+                  submitHumanProposal(thread, {
+                    operation,
+                    replacement: operation === "delete_selection" ? undefined : replacement,
+                    rationale
+                  });
+                  setReplacement("");
+                  setRationale("");
+                  setComposerOpen(false);
+                }}
+              >
+                Add proposal
+              </button>
+              <button className="secondary" onClick={() => setComposerOpen(false)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
       </div>
       {agentJobs.length > 0 && (
         <div className="agent-job-list">
@@ -1332,6 +1665,7 @@ function ThreadCard({
 function SettingsPanel({
   activeDoc,
   settings,
+  aiProviderRuntime,
   hasNotionToken,
   exportBook,
   updateSettings,
@@ -1342,6 +1676,7 @@ function SettingsPanel({
 }: {
   activeDoc?: DocumentMeta;
   settings: SettingsState;
+  aiProviderRuntime: AiProviderRuntime[];
   hasNotionToken: boolean;
   exportBook: (format: "pdf" | "docx" | "epub") => void;
   updateSettings: (settings: SettingsState) => void;
@@ -1376,6 +1711,21 @@ function SettingsPanel({
     }));
   }
 
+  function useDetectedProviderDefaults(runtime: AiProviderRuntime) {
+    updateAiProvider(runtime.id, {
+      enabled: runtime.available,
+      command: runtime.commandPath ?? runtime.command,
+      args: runtime.recommendedArgs ?? runtime.args,
+      askArgs: runtime.recommendedAskArgs ?? runtime.askArgs ?? runtime.recommendedArgs ?? runtime.args,
+      editArgs: runtime.recommendedEditArgs ?? runtime.editArgs ?? runtime.recommendedArgs ?? runtime.args
+    });
+  }
+
+  const runtimeByProvider = React.useMemo(
+    () => new Map(aiProviderRuntime.map((runtime) => [runtime.id, runtime])),
+    [aiProviderRuntime]
+  );
+
   return (
     <section className="settings-panel">
       <div>
@@ -1399,16 +1749,41 @@ function SettingsPanel({
                 />
                 <strong>{formatProviderName(name)}</strong>
               </label>
+              {runtimeByProvider.get(name) && (
+                <div className={runtimeByProvider.get(name)?.available ? "provider-status provider-status-ready" : "provider-status"}>
+                  <Terminal size={13} />
+                  <span>
+                    {runtimeByProvider.get(name)?.available
+                      ? `Detected at ${runtimeByProvider.get(name)?.commandPath}`
+                      : runtimeByProvider.get(name)?.reason}
+                  </span>
+                  {runtimeByProvider.get(name)?.available && (
+                    <button className="secondary" onClick={() => useDetectedProviderDefaults(runtimeByProvider.get(name)!)}>
+                      Use defaults
+                    </button>
+                  )}
+                </div>
+              )}
               <label>
                 Command
                 <input value={config.command} onChange={(event) => updateAiProvider(name, { command: event.target.value })} />
               </label>
               <label>
-                Args
+                Ask args
                 <input
-                  value={config.args}
-                  onChange={(event) => updateAiProvider(name, { args: event.target.value })}
-                  placeholder="exec {prompt}"
+                  value={config.askArgs ?? config.args}
+                  onChange={(event) =>
+                    updateAiProvider(name, { askArgs: event.target.value, args: event.target.value })
+                  }
+                  placeholder="{prompt}"
+                />
+              </label>
+              <label>
+                Edit args
+                <input
+                  value={config.editArgs ?? config.args}
+                  onChange={(event) => updateAiProvider(name, { editArgs: event.target.value })}
+                  placeholder="{prompt}"
                 />
               </label>
             </div>
@@ -1580,18 +1955,26 @@ function highlightFirstTextMatch(root: DocumentFragment, highlight: DocumentHigh
   parent.removeChild(node);
 }
 
-function buildAgentOptions(settings?: SettingsState) {
-  const actorAgents =
-    settings?.actors
-      .filter((actor) => actor.type === "ai")
-      .map((actor) => ({ id: actor.id, name: actor.name, enabled: true })) ?? [];
-  const providerAgents = Object.entries(settings?.aiProviders ?? {}).map(([id, config]) => ({
+function buildAgentOptions(runtimes?: AiProviderRuntime[], settings?: SettingsState) {
+  if (runtimes?.length) {
+    return runtimes.map((runtime) => ({
+      id: runtime.id,
+      name: runtime.name,
+      enabled: runtime.available,
+      configured: runtime.enabled,
+      available: runtime.available,
+      ready: runtime.ready,
+      reason: runtime.reason
+    }));
+  }
+  return Object.entries(settings?.aiProviders ?? {}).map(([id, config]) => ({
     id,
     name: formatProviderName(id),
-    enabled: config.enabled
+    enabled: config.enabled,
+    configured: config.enabled,
+    available: true,
+    ready: config.enabled
   }));
-  const agents = actorAgents.length ? actorAgents : providerAgents;
-  return agents.length ? agents : [{ id: "agent", name: "Agent", enabled: true }];
 }
 
 function formatProviderName(id: string) {
@@ -1629,12 +2012,22 @@ function isAgentJobActive(status: AgentJobStatus) {
   return status === "queued" || status === "running";
 }
 
-function agentButtonLabel(agent: AgentOption, job: AgentJob | undefined, alreadyAsked: boolean) {
-  if (!job) return alreadyAsked ? `Asked ${agent.name}` : agent.name;
+function agentButtonLabel(agent: AgentOption, job: AgentJob | undefined, alreadyAsked: boolean, mode: AgentRequestMode) {
+  const action = mode === "edit" ? "edit" : "ask";
+  if (!agent.available) return `${agent.name} missing`;
+  if (!agent.configured && !job) return `Enable & ${action}`;
+  if (!job) return alreadyAsked && mode === "ask" ? `Asked ${agent.name}` : `${action === "ask" ? "Ask" : "Edit"} ${agent.name}`;
   if (job.status === "queued") return `${agent.name} queued`;
   if (job.status === "running") return `${agent.name} running`;
   if (job.status === "failed") return `Retry ${agent.name}`;
-  return `Asked ${agent.name}`;
+  return job.mode === "edit" ? `Edited by ${agent.name}` : `Asked ${agent.name}`;
+}
+
+function agentButtonTitle(agent: AgentOption, mode: AgentRequestMode, blockedByPendingChanges: boolean) {
+  if (blockedByPendingChanges) return "Save or revert pending manuscript edits before starting another agent request.";
+  if (!agent.available) return agent.reason ?? `${agent.name} CLI was not found.`;
+  if (!agent.configured) return `Enable ${agent.name} for this repo and ${mode === "edit" ? "let it edit this document" : "ask it a question"}.`;
+  return mode === "edit" ? `Authorize ${agent.name} to edit this document` : `Ask ${agent.name}`;
 }
 
 function agentJobIcon(status: AgentJobStatus) {
@@ -1646,7 +2039,7 @@ function agentJobIcon(status: AgentJobStatus) {
 function agentJobStatusText(job: AgentJob) {
   if (job.status === "queued") return "Waiting in queue";
   if (job.status === "running") return `Running CLI request (${Math.round(job.progress)}%)`;
-  if (job.status === "completed") return job.proposalId ? "Proposal ready" : "Completed";
+  if (job.status === "completed") return job.mode === "edit" && job.changedPaths?.length ? "Edits pending review" : "Completed";
   if (job.status === "failed") return job.error ? `Failed: ${job.error}` : "Failed";
   return "Cancelled";
 }
@@ -1679,6 +2072,70 @@ function formatOperation(operation: Operation) {
   return operation.replace(/_/g, " ");
 }
 
+function createProposalId() {
+  return typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `proposal-${Date.now()}`;
+}
+
+function reorderById<T extends { id: string; order: number }>(items: T[], id: string, direction: -1 | 1) {
+  const sorted = items.slice().sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  const index = sorted.findIndex((item) => item.id === id);
+  const targetIndex = index + direction;
+  if (index < 0 || targetIndex < 0 || targetIndex >= sorted.length) return null;
+  const [item] = sorted.splice(index, 1);
+  sorted.splice(targetIndex, 0, item);
+  return sorted.map((entry, order) => ({ ...entry, order }));
+}
+
+function reorderDocumentByPath(documents: SettingsState["documents"], path: string, direction: -1 | 1) {
+  const document = documents.find((doc) => doc.path === path);
+  if (!document) return null;
+  const groupKey = documentGroupKey(document);
+  const group = documents
+    .filter((doc) => documentGroupKey(doc) === groupKey)
+    .sort((a, b) => a.order - b.order || a.path.localeCompare(b.path));
+  const index = group.findIndex((doc) => doc.path === path);
+  const targetIndex = index + direction;
+  if (index < 0 || targetIndex < 0 || targetIndex >= group.length) return null;
+  const currentOrder = group[index].order;
+  const targetOrder = group[targetIndex].order;
+  return normalizeDocumentOrders(
+    documents.map((doc) => {
+      if (doc.path === group[index].path) return { ...doc, order: targetOrder };
+      if (doc.path === group[targetIndex].path) return { ...doc, order: currentOrder };
+      return doc;
+    })
+  );
+}
+
+function normalizeSidebarOrder(settings: SettingsState): SettingsState {
+  return {
+    ...settings,
+    parts: (settings.parts ?? []).slice().sort((a, b) => a.order - b.order || a.title.localeCompare(b.title)).map((part, order) => ({ ...part, order })),
+    documents: normalizeDocumentOrders(settings.documents)
+  };
+}
+
+function normalizeDocumentOrders(documents: SettingsState["documents"]) {
+  return documents
+    .slice()
+    .sort((a, b) => documentTypeOrder(a) - documentTypeOrder(b) || a.order - b.order || a.path.localeCompare(b.path))
+    .map((doc, order) => ({ ...doc, order }));
+}
+
+function documentGroupKey(document: Pick<DocumentMeta, "type" | "partId">) {
+  return `${document.type}:${document.type === "chapter" ? document.partId ?? "unparted" : ""}`;
+}
+
+function documentTypeOrder(document: Pick<DocumentMeta, "type">) {
+  if (document.type === "summary") return 0;
+  if (document.type === "chapter") return 1;
+  return 2;
+}
+
+function sortDocuments(a: Pick<DocumentMeta, "order" | "title" | "path">, b: Pick<DocumentMeta, "order" | "title" | "path">) {
+  return a.order - b.order || a.title.localeCompare(b.title) || a.path.localeCompare(b.path);
+}
+
 function nextChapterDraft(state: BookState | null) {
   const documents = state?.documents ?? [];
   const paths = new Set(documents.map((doc) => doc.path));
@@ -1702,7 +2159,7 @@ function nextPartTitle(state: BookState | null) {
 function readRecentRepos() {
   try {
     const parsed = JSON.parse(localStorage.getItem(RECENT_REPOS_KEY) ?? "[]");
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string").slice(0, 10) : [];
   } catch {
     return [];
   }
@@ -1710,7 +2167,7 @@ function readRecentRepos() {
 
 function rememberRepo(repoPath: string, setRecentRepos: React.Dispatch<React.SetStateAction<string[]>>) {
   setRecentRepos((current) => {
-    const next = [repoPath, ...current.filter((path) => path !== repoPath)].slice(0, 8);
+    const next = [repoPath, ...current.filter((path) => path !== repoPath)].slice(0, 10);
     localStorage.setItem(RECENT_REPOS_KEY, JSON.stringify(next));
     return next;
   });

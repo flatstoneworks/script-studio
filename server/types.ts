@@ -11,6 +11,7 @@ export type ThreadStatus =
 export type ThreadItemType = "comment" | "question" | "ai_request" | "proposal" | "decision";
 export type AnchorType = "selection" | "block" | "document" | "proposal";
 export type AgentJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+export type AgentRequestMode = "ask" | "edit";
 export type ProposalOperation =
   | "replace_selection"
   | "insert_after_selection"
@@ -45,6 +46,12 @@ export interface Anchor {
   selectedText?: string;
   start?: number;
   end?: number;
+  sourceStart?: number;
+  sourceEnd?: number;
+  documentVersionId?: string;
+  documentContentHash?: string;
+  contextBefore?: string;
+  contextAfter?: string;
   blockIndex?: number;
   proposalId?: string;
 }
@@ -113,7 +120,31 @@ export interface AiProviderConfig {
   enabled: boolean;
   command: string;
   args: string;
+  askArgs?: string;
+  editArgs?: string;
   permissions: string[];
+}
+
+export interface AiProviderRuntime {
+  id: string;
+  name: string;
+  enabled: boolean;
+  available: boolean;
+  ready: boolean;
+  command: string;
+  args: string;
+  askArgs?: string;
+  editArgs?: string;
+  commandPath?: string;
+  recommendedArgs?: string;
+  recommendedAskArgs?: string;
+  recommendedEditArgs?: string;
+  reason?: string;
+}
+
+export interface PendingChange {
+  path: string;
+  status: string;
 }
 
 export interface BookState {
@@ -123,10 +154,12 @@ export interface BookState {
   threads: Thread[];
   versions: DocumentVersion[];
   agentJobs: AgentJob[];
+  pendingChanges: PendingChange[];
   integrations: {
     notion: {
       hasToken: boolean;
     };
+    aiProviders: AiProviderRuntime[];
   };
 }
 
@@ -137,6 +170,7 @@ export interface AgentJob {
   threadId: string;
   documentPath: string;
   instruction: string;
+  mode: AgentRequestMode;
   selectedText?: string;
   status: AgentJobStatus;
   progress: number;
@@ -146,6 +180,7 @@ export interface AgentJob {
   error?: string;
   result?: string;
   proposalId?: string;
+  changedPaths?: string[];
   command?: string;
 }
 
