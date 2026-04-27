@@ -26,6 +26,7 @@ import {
   MessageSquarePlus,
   Moon,
   PanelLeftClose,
+  PanelLeftOpen,
   PanelRightClose,
   Pencil,
   RotateCcw,
@@ -248,6 +249,7 @@ function App() {
   const [query, setQuery] = React.useState("");
   const [selectedText, setSelectedText] = React.useState("");
   const [leftOpen, setLeftOpen] = React.useState(true);
+  const [leftPreviewOpen, setLeftPreviewOpen] = React.useState(false);
   const [rightOpen, setRightOpen] = React.useState(true);
   const [theme, setTheme] = React.useState<"dark" | "light">("dark");
   const [body, setBody] = React.useState("");
@@ -269,6 +271,10 @@ function App() {
     document.documentElement.dataset.theme = theme;
     document.documentElement.classList.toggle("dark", theme === "dark");
   }, [theme]);
+
+  React.useEffect(() => {
+    if (leftOpen) setLeftPreviewOpen(false);
+  }, [leftOpen]);
 
   React.useEffect(() => {
     if (!resizingSidebar) return;
@@ -847,13 +853,39 @@ function App() {
   return (
     <main className="app-shell">
       <div
-        className={`workspace ${leftOpen ? "" : "left-collapsed"} ${rightOpen ? "" : "right-collapsed"}`}
+        className={`workspace ${leftOpen ? "" : "left-collapsed"} ${!leftOpen && leftPreviewOpen ? "left-preview-open" : ""} ${
+          rightOpen ? "" : "right-collapsed"
+        }`}
         style={{
           "--left-sidebar-width": `${sidebarWidths.left}px`,
           "--right-sidebar-width": `${sidebarWidths.right}px`
         } as React.CSSProperties}
       >
-        <aside className="left-pane">
+        <div
+          className="left-sidebar-shell"
+          onMouseLeave={() => setLeftPreviewOpen(false)}
+          onBlur={(event) => {
+            const nextTarget = event.relatedTarget;
+            if (!(nextTarget instanceof Node) || !event.currentTarget.contains(nextTarget)) {
+              setLeftPreviewOpen(false);
+            }
+          }}
+        >
+          <div className="sidebar-hover-bridge" aria-hidden="true" />
+          <button
+            className="sidebar-peek-button"
+            onMouseEnter={() => setLeftPreviewOpen(true)}
+            onFocus={() => setLeftPreviewOpen(true)}
+            onClick={() => {
+              setLeftOpen(true);
+              setLeftPreviewOpen(false);
+            }}
+            title="Show documents"
+            aria-label="Show documents"
+          >
+            <PanelLeftOpen size={18} />
+          </button>
+          <aside className="left-pane">
           <div className="sidebar-header">
             <div className="repo-switcher sidebar-repo-switcher">
               <button className="repo-button sidebar-repo-button" onClick={() => setRepoSwitcherOpen(!repoSwitcherOpen)} title="Switch book repo">
@@ -904,8 +936,20 @@ function App() {
                 </div>
               )}
             </div>
-            <button className="sidebar-collapse-button" onClick={() => setLeftOpen(!leftOpen)} title="Toggle documents" aria-label="Toggle documents">
-              {leftOpen ? <PanelLeftClose size={16} /> : <ChevronRight size={16} />}
+            <button
+              className="sidebar-collapse-button"
+              onClick={(event) => {
+                setLeftOpen(!leftOpen);
+                if (leftOpen) {
+                  setRepoSwitcherOpen(false);
+                  setLeftPreviewOpen(false);
+                  event.currentTarget.blur();
+                }
+              }}
+              title="Toggle documents"
+              aria-label="Toggle documents"
+            >
+              {leftOpen ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
             </button>
           </div>
           <div className="sidebar-top">
@@ -1005,7 +1049,8 @@ function App() {
               <span>Settings</span>
             </button>
           </div>
-        </aside>
+          </aside>
+        </div>
         {hoveredDocument && <DocumentHoverCard hover={hoveredDocument} />}
         <button
           className="resize-handle resize-handle-left"
