@@ -432,7 +432,10 @@ small,
 .doc-heading {
   min-width: 0;
   flex: 1;
-  display: grid;
+  display: flex;
+  align-items: center;
+  gap: calc(var(--space) * 3);
+  line-height: var(--line-tight);
 }
 
 .doc-heading strong,
@@ -440,6 +443,14 @@ small,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.doc-heading strong {
+  flex: 0 1 auto;
+}
+
+.doc-heading span {
+  min-width: 0;
 }
 
 .version-history {
