@@ -1,5 +1,6 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
+import DOMPurify from "dompurify";
 import { marked } from "marked";
 import {
   BookOpen,
@@ -233,12 +234,34 @@ interface SelectionCommentDraft {
 }
 
 const api = {
+  tokenPromise: null as Promise<string> | null,
+  async sessionToken() {
+    this.tokenPromise ??= fetch("/api/session")
+      .then(async (response) => {
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || typeof payload.token !== "string") {
+          throw new Error(payload.error ?? "Could not establish a local API session.");
+        }
+        return payload.token;
+      })
+      .catch((error) => {
+        this.tokenPromise = null;
+        throw error;
+      });
+    return this.tokenPromise;
+  },
   async request<T>(url: string, init?: RequestInit): Promise<T> {
+    const token = await this.sessionToken();
     const response = await fetch(url, {
       ...init,
-      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) }
+      headers: {
+        "Content-Type": "application/json",
+        "X-Script-Studio-Token": token,
+        ...(init?.headers ?? {})
+      }
     });
-    const payload = await response.json();
+    const text = await response.text();
+    const payload = text ? JSON.parse(text) : {};
     if (!response.ok) throw new Error(payload.error ?? payload.message ?? "Request failed");
     return payload;
   }
@@ -1982,7 +2005,7 @@ function ThreadCard({
 function MarkdownBlock({ className, content }: { className?: string; content: string }) {
   const html = React.useMemo(() => {
     const parsed = marked.parse(content);
-    return typeof parsed === "string" ? parsed : "";
+    return sanitizeMarkdownHtml(typeof parsed === "string" ? parsed : "");
   }, [content]);
   return <div className={className} dangerouslySetInnerHTML={{ __html: html }} />;
 }
@@ -2285,8 +2308,17 @@ function getDocumentSelectionToolbarState(
 
 function renderDocumentHtml(content: string, highlights: DocumentHighlight[]) {
   const parsed = marked.parse(content);
-  const html = typeof parsed === "string" ? parsed : "";
+  const html = sanitizeMarkdownHtml(typeof parsed === "string" ? parsed : "");
   return applyThreadHighlights(html, highlights);
+}
+
+function sanitizeMarkdownHtml(html: string) {
+  return DOMPurify.sanitize(html, {
+    USE_PROFILES: { html: true },
+    ADD_ATTR: ["target"],
+    FORBID_TAGS: ["style", "script", "iframe", "object", "embed", "form", "input", "button"],
+    FORBID_ATTR: ["style", "onerror", "onload", "onclick", "onmouseover"]
+  });
 }
 
 function applyThreadHighlights(html: string, highlights: DocumentHighlight[]) {

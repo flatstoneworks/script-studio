@@ -108,7 +108,7 @@ export class BookService {
         .slice()
         .sort((a, b) => a.order - b.order || a.path.localeCompare(b.path))
         .map(async (doc) => {
-          const content = await fs.readFile(path.join(repoPath, doc.path), "utf8");
+          const content = await readRepoTextFile(repoPath, doc.path, { extension: ".md", label: "Document path" });
           return { ...doc, content, hash: hashContent(content) };
         })
     );
@@ -137,9 +137,10 @@ export class BookService {
     if (settings.documents.some((doc) => doc.path === docPath)) {
       throw new Error("Document already exists in metadata.");
     }
-    const absolutePath = path.join(repoPath, docPath);
-    await fs.mkdir(path.dirname(absolutePath), { recursive: true });
-    await fs.writeFile(absolutePath, input.content ?? `# ${input.title}\n\n`, "utf8");
+    await writeRepoTextFile(repoPath, docPath, input.content ?? `# ${input.title}\n\n`, {
+      extension: ".md",
+      label: "Document path"
+    });
     settings.documents.push({
       path: docPath,
       title: input.title,
@@ -157,12 +158,13 @@ export class BookService {
     const repoPath = this.requireRepo();
     await this.assertNoExternalGitChanges(repoPath);
     const settings = await this.readSettings();
-    const document = settings.documents.find((doc) => doc.path === input.path);
+    const docPath = sanitizeRelativeMarkdownPath(input.path);
+    const document = settings.documents.find((doc) => doc.path === docPath);
     if (!document) throw new Error("Document not found.");
     Object.assign(document, { title: input.title, type: input.type, order: input.order });
     await this.writeSettings(settings);
-    await this.appendEvent(repoPath, "document_meta_updated", settings.currentActorId, { path: input.path });
-    await this.commit(repoPath, `Update document metadata for ${input.path}`);
+    await this.appendEvent(repoPath, "document_meta_updated", settings.currentActorId, { path: docPath });
+    await this.commit(repoPath, `Update document metadata for ${docPath}`);
     return this.getState();
   }
 
@@ -213,14 +215,15 @@ export class BookService {
     const repoPath = this.requireRepo();
     await this.assertNoExternalGitChanges(repoPath);
     const settings = await this.readSettings();
+    const documentPath = sanitizeRelativeMarkdownPath(input.documentPath);
     const anchor = await this.hydrateAnchor(repoPath, settings, {
       ...input.anchor,
-      documentPath: input.documentPath
+      documentPath
     });
     const now = new Date().toISOString();
     const thread: Thread = {
       id: nanoid(),
-      documentPath: input.documentPath,
+      documentPath,
       status: input.proposal ? "in_discussion" : "open",
       anchor,
       items: [
@@ -278,6 +281,7 @@ export class BookService {
     await this.assertNoExternalGitChanges(repoPath);
     const settings = await this.readSettings();
     const mode = input.mode ?? "ask";
+    const documentPath = sanitizeRelativeMarkdownPath(input.documentPath);
     let providerConfig = settings.aiProviders[input.provider];
     if (!providerConfig) throw new Error("Agent provider is not configured.");
     if (!providerConfig.enabled && FIRST_PARTY_AI_PROVIDERS.has(input.provider)) {
@@ -290,13 +294,16 @@ export class BookService {
 
     const threads = await this.readThreads();
     const thread = findThread(threads, input.threadId);
+    if (thread.documentPath !== documentPath) {
+      throw new Error("Agent request document does not match the thread document.");
+    }
     const now = new Date().toISOString();
     const job: AgentJob = {
       id: nanoid(),
       provider: input.provider,
       providerName: formatProviderName(input.provider),
       threadId: input.threadId,
-      documentPath: input.documentPath,
+      documentPath,
       selectedText: input.selectedText,
       instruction: input.instruction,
       mode,
@@ -368,10 +375,9 @@ export class BookService {
     const proposal = proposalItem?.proposal;
     if (!proposal) throw new Error("Proposal not found.");
 
-    const documentPath = path.join(repoPath, thread.documentPath);
-    const current = await fs.readFile(documentPath, "utf8");
+    const current = await readRepoTextFile(repoPath, thread.documentPath, { extension: ".md", label: "Document path" });
     const next = applyProposal(current, thread.anchor, proposal);
-    await fs.writeFile(documentPath, next, "utf8");
+    await writeRepoTextFile(repoPath, thread.documentPath, next, { extension: ".md", label: "Document path" });
 
     thread.status = "accepted";
     thread.updatedAt = new Date().toISOString();
@@ -401,8 +407,9 @@ export class BookService {
   async updateSettings(settings: BookSettings) {
     const repoPath = this.requireRepo();
     await this.assertNoExternalGitChanges(repoPath);
-    await this.writeSettings(settings);
-    await this.appendEvent(repoPath, "settings_updated", settings.currentActorId, {});
+    const nextSettings = normalizeBookSettings(settings);
+    await this.writeSettings(nextSettings);
+    await this.appendEvent(repoPath, "settings_updated", nextSettings.currentActorId, {});
     await this.commit(repoPath, "Update Script Studio settings");
     return this.getState();
   }
@@ -440,9 +447,10 @@ export class BookService {
     const repoPath = this.requireRepo();
     await this.assertNoExternalGitChanges(repoPath);
     const { settings, token, bookSettings } = await this.requireNotion();
-    const document = bookSettings.documents.find((doc) => doc.path === documentPath);
+    const requestedPath = sanitizeRelativeMarkdownPath(documentPath);
+    const document = bookSettings.documents.find((doc) => doc.path === requestedPath);
     if (!document) throw new Error("Document not found.");
-    const content = await fs.readFile(path.join(repoPath, document.path), "utf8");
+    const content = await readRepoTextFile(repoPath, document.path, { extension: ".md", label: "Document path" });
     const markdown = ensureMarkdownTitle(content, document.title);
     const existingPageId = settings.documentPageIds[document.path];
     const response = existingPageId
@@ -468,7 +476,9 @@ export class BookService {
       .sort((a, b) => a.order - b.order);
     const docs = chapters.length ? chapters : bookSettings.documents.filter((doc) => doc.type !== "note");
     const parts = await Promise.all(
-      docs.map(async (doc) => ensureMarkdownTitle(await fs.readFile(path.join(repoPath, doc.path), "utf8"), doc.title))
+      docs.map(async (doc) =>
+        ensureMarkdownTitle(await readRepoTextFile(repoPath, doc.path, { extension: ".md", label: "Document path" }), doc.title)
+      )
     );
     const markdown = [`# ${bookSettings.title}`, ...parts].join("\n\n---\n\n");
     const response = settings.bookPageId
@@ -514,7 +524,7 @@ export class BookService {
     const commitHash = await this.currentCommit(repoPath);
     const versions = await this.readVersions();
     for (const documentPath of documentPaths) {
-      const content = await fs.readFile(path.join(repoPath, documentPath), "utf8");
+      const content = await readRepoTextFile(repoPath, documentPath, { extension: ".md", label: "Document path" });
       versions.unshift({
         id: nanoid(),
         commitHash,
@@ -601,9 +611,9 @@ export class BookService {
       if (!providerConfig.enabled) throw new Error(`${job.providerName} is disabled in Settings.`);
       if (!providerConfig.command.trim()) throw new Error(`${job.providerName} has no CLI command configured.`);
 
-      const document = await fs.readFile(path.join(repoPath, job.documentPath), "utf8");
+      const document = await readRepoTextFile(repoPath, job.documentPath, { extension: ".md", label: "Document path" });
       const prompt = buildAgentPrompt({ settings, job, document, repoPath });
-      const output = await runProviderCommand(providerConfig, job.mode, repoPath, prompt, {
+      const providerRun = await runProviderCommand(providerConfig, job.mode, repoPath, prompt, {
         jobId: job.id,
         threadId: job.threadId,
         documentPath: job.documentPath,
@@ -611,7 +621,15 @@ export class BookService {
         selectedText: job.selectedText ?? "",
         instruction: job.instruction
       });
-      const trimmedOutput = output.trim();
+      const trimmedOutput = providerRun.output.trim();
+      let editedDocument = false;
+      if (job.mode === "edit" && providerRun.editedDocumentContent !== undefined && providerRun.editedDocumentContent !== document) {
+        await writeRepoTextFile(repoPath, job.documentPath, providerRun.editedDocumentContent, {
+          extension: ".md",
+          label: "Document path"
+        });
+        editedDocument = true;
+      }
       const allChanges = await this.readGitChanges(repoPath);
       const changedPaths = allChanges
         .filter((change) => !change.path.startsWith(`${BOOKTOOL_DIR}/`))
@@ -624,7 +642,7 @@ export class BookService {
           `${job.providerName} changed files outside its authorized scope: ${unauthorizedChanges.join(", ")}`
         );
       }
-      const editedDocument = job.mode === "edit" && changedPaths.includes(job.documentPath);
+      editedDocument = editedDocument || (job.mode === "edit" && changedPaths.includes(job.documentPath));
       if (!trimmedOutput && !editedDocument) throw new Error(`${job.providerName} returned an empty response.`);
 
       const completedAt = new Date().toISOString();
@@ -701,7 +719,7 @@ export class BookService {
     let changed = false;
     for (const markdownPath of allMarkdown) {
       if (known.has(markdownPath)) continue;
-      const content = await fs.readFile(path.join(repoPath, markdownPath), "utf8");
+      const content = await readRepoTextFile(repoPath, markdownPath, { extension: ".md", label: "Document path" });
       settings.documents.push({
         path: markdownPath,
         title: inferTitle(markdownPath, content),
@@ -729,14 +747,11 @@ export class BookService {
 
   private async readSettingsAt(repoPath: string) {
     const settings = await readJson<BookSettings>(path.join(repoPath, SETTINGS_FILE));
-    settings.notion ??= defaultNotionSettings();
-    settings.parts ??= [];
-    settings.aiProviders = normalizeAiProviders(settings.aiProviders ?? {});
-    return settings;
+    return normalizeBookSettings(settings);
   }
 
   private async writeSettings(settings: BookSettings) {
-    await writeJson(path.join(this.requireRepo(), SETTINGS_FILE), settings);
+    await writeJson(path.join(this.requireRepo(), SETTINGS_FILE), normalizeBookSettings(settings));
   }
 
   private async describeAiProviders(settings: BookSettings): Promise<AiProviderRuntime[]> {
@@ -795,8 +810,8 @@ export class BookService {
 
   private async readThreadsAt(repoPath: string) {
     const threadsDir = path.join(repoPath, THREADS_DIR);
-    const threads = await readThreadFiles(threadsDir);
-    const legacyThreads = await readJson<Thread[]>(path.join(repoPath, LEGACY_THREADS_FILE), []);
+    const threads = (await readThreadFiles(threadsDir)).map(normalizeThreadRecord);
+    const legacyThreads = (await readJson<Thread[]>(path.join(repoPath, LEGACY_THREADS_FILE), [])).map(normalizeThreadRecord);
     if (!threads.length) return sortThreads(legacyThreads);
     const byId = new Map(legacyThreads.map((thread) => [thread.id, thread]));
     for (const thread of threads) byId.set(thread.id, thread);
@@ -871,7 +886,7 @@ export class BookService {
   private async hydrateAnchor(repoPath: string, settings: BookSettings, input: Anchor): Promise<Anchor> {
     const document = settings.documents.find((doc) => doc.path === input.documentPath);
     if (!document) throw new Error("Anchor document not found.");
-    const content = await fs.readFile(path.join(repoPath, document.path), "utf8");
+    const content = await readRepoTextFile(repoPath, document.path, { extension: ".md", label: "Document path" });
     const version = await this.ensureDocumentVersion(repoPath, document.path, content, settings.currentActorId);
     const selectedText = input.selectedText?.trim();
     const range = selectedText ? findSelectedTextRange(content, selectedText, input) : null;
@@ -1066,7 +1081,7 @@ function buildAgentPrompt({
     return [
       `You are ${job.providerName}, an editing agent working in Script Studio.`,
       `Book: ${settings.title}`,
-      `Repository: ${repoPath}`,
+      "Workspace: the current working directory is an isolated copy of the authorized document.",
       `Authorized document: ${job.documentPath}`,
       "",
       "The user has authorized you to edit the authorized document in this repository.",
@@ -1127,11 +1142,21 @@ async function runProviderCommand(
   context: Record<string, string>
 ) {
   const command = config.command.trim();
-  const workdir = mode === "edit" ? repoPath : await fs.mkdtemp(path.join(os.tmpdir(), "script-studio-agent-"));
+  const workdir = await fs.mkdtemp(path.join(os.tmpdir(), "script-studio-agent-"));
+  const agentRepoPath = workdir;
+  if (mode === "edit") {
+    const documentPath = sanitizeRelativeMarkdownPath(context.documentPath);
+    await writeRepoTextFile(
+      workdir,
+      documentPath,
+      await readRepoTextFile(repoPath, documentPath, { extension: ".md", label: "Document path" }),
+      { extension: ".md", label: "Document path" }
+    );
+  }
   const promptPath = path.join(workdir, "prompt.txt");
   const contextPath = path.join(workdir, "context.json");
   await fs.writeFile(promptPath, prompt, "utf8");
-  await fs.writeFile(contextPath, `${JSON.stringify(context, null, 2)}\n`, "utf8");
+  await fs.writeFile(contextPath, `${JSON.stringify({ ...context, repoPath: agentRepoPath, workdir }, null, 2)}\n`, "utf8");
   const outputPath = path.join(workdir, ".booktool", "agent-output.txt");
   await fs.mkdir(path.dirname(outputPath), { recursive: true });
   const argsText = providerArgsForMode(config, mode);
@@ -1140,11 +1165,11 @@ async function runProviderCommand(
     promptPath,
     contextPath,
     outputPath,
-    repoPath,
+    repoPath: agentRepoPath,
     workdir
   });
   try {
-    return await new Promise<string>((resolve, reject) => {
+    const output = await new Promise<string>((resolve, reject) => {
       const child = spawn(command, args, {
         cwd: workdir,
         env: {
@@ -1192,13 +1217,19 @@ async function runProviderCommand(
         }
       });
     });
+    const editedDocumentContent =
+      mode === "edit"
+        ? await readRepoTextFile(workdir, sanitizeRelativeMarkdownPath(context.documentPath), {
+            extension: ".md",
+            label: "Document path"
+          })
+        : undefined;
+    return { output, editedDocumentContent };
   } finally {
     await removeIfExists(promptPath);
     await removeIfExists(contextPath);
     await removeIfExists(outputPath);
-    if (mode === "ask") {
-      await fs.rm(workdir, { recursive: true, force: true });
-    }
+    await fs.rm(workdir, { recursive: true, force: true });
   }
 }
 
@@ -1524,6 +1555,38 @@ function normalizeAiProviders(configured: Record<string, AiProviderConfig>) {
   return providers;
 }
 
+function normalizeBookSettings(settings: BookSettings): BookSettings {
+  const documents = settings.documents.map((doc) => ({
+    ...doc,
+    path: sanitizeRelativeMarkdownPath(doc.path)
+  }));
+  const seenDocumentPaths = new Set<string>();
+  for (const document of documents) {
+    if (seenDocumentPaths.has(document.path)) throw new Error(`Duplicate document path in settings: ${document.path}`);
+    seenDocumentPaths.add(document.path);
+  }
+
+  return {
+    ...settings,
+    notion: settings.notion ?? defaultNotionSettings(),
+    parts: settings.parts ?? [],
+    documents,
+    aiProviders: normalizeAiProviders(settings.aiProviders ?? {})
+  };
+}
+
+function normalizeThreadRecord(thread: Thread): Thread {
+  const documentPath = sanitizeRelativeMarkdownPath(thread.documentPath);
+  return {
+    ...thread,
+    documentPath,
+    anchor: {
+      ...thread.anchor,
+      documentPath: sanitizeRelativeMarkdownPath(thread.anchor?.documentPath ?? documentPath)
+    }
+  };
+}
+
 function shouldUseRecommendedProviderArgs(providerId: string, args: string | undefined) {
   const trimmed = args?.trim() ?? "";
   if (!trimmed) return true;
@@ -1621,7 +1684,7 @@ async function notionRequest<T>(
     },
     body: options.body ? JSON.stringify(options.body) : undefined
   });
-  const payload = await response.json().catch(() => ({}));
+  const payload = (await response.json().catch(() => ({}))) as { message?: unknown };
   if (!response.ok) {
     const message = typeof payload.message === "string" ? payload.message : `Notion request failed with ${response.status}`;
     throw new Error(message);
@@ -1630,10 +1693,82 @@ async function notionRequest<T>(
 }
 
 function sanitizeRelativeMarkdownPath(input: string) {
-  const clean = input.replace(/^\/+/, "");
-  if (clean.includes("..")) throw new Error("Document path must stay inside the repo.");
-  if (!clean.endsWith(".md")) throw new Error("Document path must end with .md.");
-  return clean;
+  return sanitizeRepoRelativePath(input, { extension: ".md", label: "Document path" });
+}
+
+function sanitizeRepoRelativePath(
+  input: string,
+  options: { extension?: string; label?: string } = {}
+) {
+  const label = options.label ?? "Path";
+  if (typeof input !== "string" || !input.trim()) throw new Error(`${label} is required.`);
+  if (input.includes("\0")) throw new Error(`${label} cannot contain null bytes.`);
+  if (path.isAbsolute(input)) throw new Error(`${label} must be relative to the repo.`);
+
+  const normalizedSlashes = input.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  const normalized = path.posix.normalize(normalizedSlashes);
+  if (
+    !normalized ||
+    normalized === "." ||
+    normalized === ".." ||
+    normalized.startsWith("../") ||
+    normalized.includes("/../")
+  ) {
+    throw new Error(`${label} must stay inside the repo.`);
+  }
+  if (options.extension && !normalized.endsWith(options.extension)) {
+    throw new Error(`${label} must end with ${options.extension}.`);
+  }
+  return normalized;
+}
+
+function resolveRepoPath(
+  repoPath: string,
+  relativePath: string,
+  options: { extension?: string; label?: string } = {}
+) {
+  const clean = sanitizeRepoRelativePath(relativePath, options);
+  const root = path.resolve(repoPath);
+  const resolved = path.resolve(root, clean);
+  if (!isPathInside(root, resolved)) throw new Error(`${options.label ?? "Path"} must stay inside the repo.`);
+  return resolved;
+}
+
+async function readRepoTextFile(
+  repoPath: string,
+  relativePath: string,
+  options: { extension?: string; label?: string } = {}
+) {
+  const filePath = resolveRepoPath(repoPath, relativePath, options);
+  await assertRealPathInsideRepo(repoPath, filePath);
+  return fs.readFile(filePath, "utf8");
+}
+
+async function writeRepoTextFile(
+  repoPath: string,
+  relativePath: string,
+  content: string,
+  options: { extension?: string; label?: string } = {}
+) {
+  const filePath = resolveRepoPath(repoPath, relativePath, options);
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await assertParentRealPathInsideRepo(repoPath, filePath);
+  await fs.writeFile(filePath, content, "utf8");
+}
+
+async function assertRealPathInsideRepo(repoPath: string, filePath: string) {
+  const [rootReal, fileReal] = await Promise.all([fs.realpath(repoPath), fs.realpath(filePath)]);
+  if (!isPathInside(rootReal, fileReal)) throw new Error("Resolved file path escapes the repo.");
+}
+
+async function assertParentRealPathInsideRepo(repoPath: string, filePath: string) {
+  const [rootReal, parentReal] = await Promise.all([fs.realpath(repoPath), fs.realpath(path.dirname(filePath))]);
+  if (!isPathInside(rootReal, parentReal)) throw new Error("Resolved file path escapes the repo.");
+}
+
+function isPathInside(root: string, candidate: string) {
+  const relative = path.relative(root, candidate);
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
 async function listMarkdownFiles(root: string) {
@@ -1645,7 +1780,7 @@ async function listMarkdownFiles(root: string) {
       const absolute = path.join(directory, entry.name);
       if (entry.isDirectory()) await walk(absolute);
       if (entry.isFile() && entry.name.endsWith(".md")) {
-        found.push(path.relative(root, absolute));
+        found.push(sanitizeRelativeMarkdownPath(path.relative(root, absolute)));
       }
     }
   }
@@ -1695,15 +1830,15 @@ async function buildBookExportMarkdown(repoPath: string, settings: BookSettings,
       if (!partDocs.length) continue;
       chunks.push(`# ${part.title}`);
       for (const doc of partDocs) {
-        chunks.push(ensureMarkdownTitle(await fs.readFile(path.join(repoPath, doc.path), "utf8"), doc.title));
+        chunks.push(ensureMarkdownTitle(await readRepoTextFile(repoPath, doc.path, { extension: ".md", label: "Document path" }), doc.title));
       }
     }
     for (const doc of chaptersByPart.get(undefined) ?? []) {
-      chunks.push(ensureMarkdownTitle(await fs.readFile(path.join(repoPath, doc.path), "utf8"), doc.title));
+      chunks.push(ensureMarkdownTitle(await readRepoTextFile(repoPath, doc.path, { extension: ".md", label: "Document path" }), doc.title));
     }
   } else {
     for (const doc of docs) {
-      chunks.push(ensureMarkdownTitle(await fs.readFile(path.join(repoPath, doc.path), "utf8"), doc.title));
+      chunks.push(ensureMarkdownTitle(await readRepoTextFile(repoPath, doc.path, { extension: ".md", label: "Document path" }), doc.title));
     }
   }
 
@@ -1773,8 +1908,9 @@ async function exists(filePath: string) {
 
 async function stageableGitPaths(repoPath: string, relativePaths: string[]) {
   const stagePaths: string[] = [];
-  for (const relativePath of relativePaths) {
-    if (await exists(path.join(repoPath, relativePath))) {
+  for (const rawRelativePath of relativePaths) {
+    const relativePath = sanitizeRepoRelativePath(rawRelativePath, { label: "Git path" });
+    if (await exists(resolveRepoPath(repoPath, relativePath, { label: "Git path" }))) {
       stagePaths.push(relativePath);
       continue;
     }

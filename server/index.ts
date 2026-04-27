@@ -1,6 +1,7 @@
 import cors from "cors";
 import express from "express";
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -11,8 +12,30 @@ import { BookService } from "./bookService.js";
 const app = express();
 const service = new BookService();
 const execFileAsync = promisify(execFile);
+const port = Number(process.env.SCRIPT_STUDIO_API_PORT ?? process.env.PORT ?? 4317);
+const clientPort = Number(process.env.SCRIPT_STUDIO_CLIENT_PORT ?? 5173);
+const sessionToken = crypto.randomBytes(32).toString("base64url");
+const allowedOrigins = new Set([
+  `http://127.0.0.1:${clientPort}`,
+  `http://localhost:${clientPort}`,
+  `http://127.0.0.1:${port}`,
+  `http://localhost:${port}`,
+  ...parseAllowedOrigins(process.env.SCRIPT_STUDIO_ALLOWED_ORIGINS)
+]);
 
-app.use(cors());
+app.disable("x-powered-by");
+app.use(securityHeaders);
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.has(origin)) {
+      callback(null, true);
+      return;
+    }
+    callback(new Error("Origin is not allowed to access the Script Studio API."));
+  },
+  allowedHeaders: ["Content-Type", "X-Script-Studio-Token"],
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+}));
 app.use(express.json({ limit: "25mb" }));
 
 const documentType = z.enum(["summary", "chapter", "note"]);
@@ -24,6 +47,9 @@ const proposalOperation = z.enum([
   "delete_selection",
   "replace_document"
 ]);
+
+app.get("/api/session", (_req, res) => res.json({ token: sessionToken }));
+app.use("/api", requireSessionToken);
 
 app.get("/api/state", asyncHandler(async (_req, res) => res.json(await service.getState())));
 
@@ -221,19 +247,47 @@ app.post("/api/export/:format", asyncHandler(async (req, res) => {
   res.json(await service.exportBook(format));
 }));
 
+app.use(express.static(path.resolve(process.cwd(), "dist")));
+app.get("*", (req, res, next) => {
+  if (req.path.startsWith("/api/")) return next();
+  res.sendFile(path.resolve(process.cwd(), "dist", "index.html"), (err) => {
+    if (err) next(err);
+  });
+});
+
 app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   const message = err instanceof z.ZodError ? formatZodError(err) : err instanceof Error ? err.message : "Unknown error";
   res.status(400).json({ error: message });
 });
 
-const port = Number(process.env.SCRIPT_STUDIO_API_PORT ?? process.env.PORT ?? 4317);
-
 app.listen(port, "127.0.0.1", () => {
   console.log(`Script Studio API listening on http://127.0.0.1:${port}`);
 });
 
+function securityHeaders(_req: express.Request, res: express.Response, next: express.NextFunction) {
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+  next();
+}
+
+function requireSessionToken(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (req.get("X-Script-Studio-Token") === sessionToken) {
+    next();
+    return;
+  }
+  res.status(403).json({ error: "Missing or invalid Script Studio API session token." });
+}
+
 function asyncHandler(handler: express.RequestHandler): express.RequestHandler {
   return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+}
+
+function parseAllowedOrigins(value: string | undefined) {
+  return (value ?? "")
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean);
 }
 
 function formatZodError(err: z.ZodError) {

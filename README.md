@@ -19,6 +19,7 @@ Implemented or scaffolded:
 - Basic full-text search across loaded markdown documents.
 - Comment/request sidebar with active thread filtering.
 - Selection-based comment anchors highlighted in the rendered document.
+- Sanitized markdown rendering for manuscript content and agent responses.
 - Proposal accept flow for four operations:
   - `replace_selection`
   - `insert_after_selection`
@@ -26,23 +27,22 @@ Implemented or scaffolded:
   - `replace_document`
 - Per-document version records after accepted proposals.
 - AI provider configuration model for Codex CLI and Claude Code.
-- Background agent job queue plumbing in the server service.
+- Background agent job queue wired through the API and UI.
+- Isolated temporary workspaces for AI edit requests, with only the authorized document copied back for review.
 - Settings surface for actors, AI providers, exports, and Notion publishing.
-- Placeholder export endpoints for PDF, DOCX, and EPUB.
+- Pandoc-backed export endpoints for PDF, DOCX, and EPUB.
 - Sample `humanoid-robots-book` repo with imported chapters and `.booktool` metadata.
 
 Known gaps:
 
-- AI requests are not fully wired end to end from the UI to the agent queue. The service has `enqueueAgentRequest`, but the exposed API/UI currently only records an `ai_request` item or returns a stub from `/api/ai/request`.
-- Export endpoints currently write placeholder text content with the requested extension. They do not yet produce real PDF, DOCX, or EPUB binaries.
-- Version history is represented by a header chip, not yet by a full document history dropdown.
-- Anchors currently store and match selected text. They do not yet store markdown source offsets, surrounding context, or base document version IDs.
+- AI requests are queued and executed, but agent outputs are still plain-text comments or pending direct document edits rather than structured proposal objects.
+- PDF, DOCX, and EPUB export requires Pandoc on PATH. PDF export uses Typst when available.
+- Version history is visible in a header dropdown, but it is not yet a full restore/compare workflow.
+- Anchors store source offsets, selected text, context, and document version metadata, but proposal application still needs stronger conflict handling against immutable base versions.
 - Proposal application finds the first matching selected text in the current document instead of validating against a specific immutable document version.
-- Human proposal composition is not yet a first-class UI flow; the current right sidebar mainly creates comments/requests.
 - Document reorder is metadata-supported at the API level but not yet implemented as a complete sidebar drag/reorder workflow.
-- Recent repos are stored in browser local storage and currently capped at 8, while the product target is 10.
-- External repo change detection and conflict handling are not yet implemented.
-- Agent sandboxing is not complete: provider commands currently run with the repo as the working directory, while the product target is to run agents outside the repo and accept only structured JSON results.
+- External repo change detection exists before writes, but conflict resolution is still a hard stop rather than an assisted merge flow.
+- Agent sandboxing still depends on provider CLI behavior and local permissions; structured JSON results and stricter patch validation remain future work.
 
 ## Product Model
 
@@ -127,7 +127,8 @@ npm run build
 npm run dev      # Run API and client together
 npm run server   # Run only the Express API in watch mode
 npm run client   # Run only the Vite client
-npm run build    # Type-check and build the frontend
+npm run build    # Type-check and build the frontend and server
+npm run start    # Run the built server and serve the built frontend
 ```
 
 ## API Overview
@@ -150,24 +151,21 @@ Current server routes include:
 - `POST /api/threads/:id/accept`
 - `PUT /api/settings`
 - `POST /api/ai/request`
+- `GET /api/agent-jobs`
+- `POST /api/ai/providers/:provider/enable`
+- `POST /api/changes/save`
+- `POST /api/changes/revert`
 - `POST /api/export/:format`
 - Notion integration routes under `/api/notion/*`
 
 ## Next Implementation Priorities
 
-1. Wire the UI agent buttons to a real API route that calls `BookService.enqueueAgentRequest`.
-2. Make the AI provider execution conform to the product contract:
-   - fresh process per request
-   - temp working directory
-   - no direct repo writes
-   - structured JSON output validation
-3. Store robust anchors with document version ID, markdown source offsets, selected text, and surrounding context.
-4. Add a first-class human proposal composer.
-5. Replace the version chip with a per-document version history dropdown.
-6. Implement document and part reordering in the sidebar.
-7. Replace export placeholders with real PDF, DOCX, and EPUB generation.
-8. Add external git state detection before writes.
-9. Cap recent repos at 10 and expose recent repo management.
+1. Convert AI ask/edit results into structured proposal objects with schema validation.
+2. Add assisted conflict resolution for stale anchors and external git changes.
+3. Add document version restore/compare views.
+4. Implement document and part reordering in the sidebar.
+5. Add automated tests for path validation, proposal application, agent isolation, and git write flows.
+6. Expose recent repo management beyond local browser storage.
 
 ## Sample Book Repo
 
