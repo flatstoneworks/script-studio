@@ -2,8 +2,6 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { marked } from "marked";
 import {
-  ArrowDown,
-  ArrowUp,
   BookOpen,
   Bot,
   ChevronDown,
@@ -44,7 +42,7 @@ import {
 import "./styles.css";
 
 type DocumentType = "summary" | "chapter" | "note";
-type Status = "open" | "in_discussion" | "accepted" | "rejected" | "resolved" | "superseded" | "stale";
+type Status = "open" | "in_discussion" | "accepted" | "rejected" | "resolved" | "superseded" | "stale" | "removed";
 type Operation = "replace_selection" | "insert_after_selection" | "delete_selection" | "replace_document";
 type AgentJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 type AgentRequestMode = "ask" | "edit";
@@ -252,6 +250,7 @@ const RECENT_REPOS_KEY = "script-studio.recentRepos";
 const REPO_SLUGS_KEY = "script-studio.repoSlugs";
 const SIDEBAR_WIDTHS_KEY = "script-studio.sidebarWidths";
 const READER_FONT_SIZE_KEY = "script-studio.readerFontSize";
+const SEEN_COMPLETED_CHAPTER_JOBS_KEY = "script-studio.seenCompletedChapterJobs";
 
 function App() {
   const documentRef = React.useRef<HTMLElement | null>(null);
@@ -279,6 +278,7 @@ function App() {
   const [sidebarWidths, setSidebarWidths] = React.useState(() => readSidebarWidths());
   const [resizingSidebar, setResizingSidebar] = React.useState<"left" | "right" | null>(null);
   const [readerFontSize, setReaderFontSize] = React.useState(() => readReaderFontSize());
+  const [seenCompletedChapterJobIds, setSeenCompletedChapterJobIds] = React.useState(() => readSeenCompletedChapterJobIds());
   const [readerAtTop, setReaderAtTop] = React.useState(true);
   const [selectionToolbar, setSelectionToolbar] = React.useState<SelectionToolbarState | null>(null);
   const [selectionCommentDraft, setSelectionCommentDraft] = React.useState<SelectionCommentDraft | null>(null);
@@ -348,7 +348,7 @@ function App() {
   const visibleThreads =
     state?.threads.filter((thread) => {
       const matchesDoc = activeDoc ? thread.documentPath === activeDoc.path : true;
-      const isHidden = ["accepted", "rejected", "resolved", "superseded"].includes(thread.status);
+      const isHidden = ["accepted", "rejected", "resolved", "superseded", "removed"].includes(thread.status);
       return matchesDoc && !isHidden;
     }) ?? [];
 
@@ -426,8 +426,8 @@ function App() {
   }, [state?.settings.actors, state?.settings.aiProviders]);
   const hasActiveAgentJobs = state?.agentJobs.some((job) => isAgentJobActive(job.status)) ?? false;
   const chapterAgentJobsByPath = React.useMemo(
-    () => sidebarChapterAgentJobsByPath(state?.agentJobs ?? []),
-    [state?.agentJobs]
+    () => sidebarChapterAgentJobsByPath(state?.agentJobs ?? [], seenCompletedChapterJobIds),
+    [state?.agentJobs, seenCompletedChapterJobIds]
   );
   const pendingDocumentChanges =
     state?.pendingChanges.filter((change) => state.settings.documents.some((doc) => doc.path === change.path)) ?? [];
@@ -616,33 +616,6 @@ function App() {
     }
   }
 
-  async function movePart(partId: string, direction: -1 | 1) {
-    if (!state) return;
-    const parts = reorderById(state.settings.parts ?? [], partId, direction);
-    if (!parts) return;
-    await saveSettingsWithSidebarOrder({ ...state.settings, parts });
-  }
-
-  async function moveDocument(path: string, direction: -1 | 1) {
-    if (!state) return;
-    const documents = reorderDocumentByPath(state.settings.documents, path, direction);
-    if (!documents) return;
-    await saveSettingsWithSidebarOrder({ ...state.settings, documents });
-  }
-
-  async function saveSettingsWithSidebarOrder(nextSettings: SettingsState) {
-    try {
-      await load(
-        await api.request<BookState>("/api/settings", {
-          method: "PUT",
-          body: JSON.stringify(normalizeSidebarOrder(nextSettings))
-        })
-      );
-    } catch (err) {
-      setError(errorMessage(err));
-    }
-  }
-
   async function submitHumanProposal(thread: Thread, input: { operation: Operation; replacement?: string; rationale?: string }) {
     const rationale = input.rationale?.trim();
     try {
@@ -812,8 +785,21 @@ function App() {
   }
 
   function setActiveDocument(path: string) {
+    markChapterAgentJobSeen(path);
     setActivePath(path);
     setSettingsOpen(false);
+  }
+
+  function markChapterAgentJobSeen(path: string) {
+    const job = chapterAgentJobsByPath.get(path);
+    if (job?.status !== "completed") return;
+    setSeenCompletedChapterJobIds((current) => {
+      if (current.has(job.id)) return current;
+      const next = new Set(current);
+      next.add(job.id);
+      writeSeenCompletedChapterJobIds(next);
+      return next;
+    });
   }
 
   function handleReaderScroll(event: React.UIEvent<HTMLElement>) {
@@ -842,6 +828,19 @@ function App() {
     }
     setSelectionToolbar(nextSelection);
     setFocusedThreadId(null);
+  }
+
+  function selectDocumentBlockFromDoubleClick(event: React.MouseEvent<HTMLElement>) {
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    const block = target?.closest<HTMLElement>("p, li, blockquote, h1, h2, h3, h4, h5, h6");
+    if (!block || !documentRef.current?.contains(block)) return;
+
+    const range = document.createRange();
+    range.selectNodeContents(block);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    window.requestAnimationFrame(refreshDocumentSelection);
   }
 
   function openSelectionComment() {
@@ -1119,7 +1118,6 @@ function App() {
               documents={sidebarGroups.summaries}
               activePath={activeDoc?.path}
               setActivePath={setActiveDocument}
-              moveDocument={moveDocument}
               chapterAgentJobsByPath={chapterAgentJobsByPath}
               showDocumentHover={showDocumentHover}
               hideDocumentHover={() => setHoveredDocument(null)}
@@ -1135,7 +1133,6 @@ function App() {
                       <small>{part.chapters.length}</small>
                       {part.collapsed ? <ChevronRight size={15} /> : <ChevronDown size={15} />}
                     </button>
-                    <ReorderControls moveUp={() => movePart(part.id, -1)} moveDown={() => movePart(part.id, 1)} />
                   </div>
                   {!part.collapsed && (
                     <div className="part-documents">
@@ -1145,7 +1142,6 @@ function App() {
                           doc={doc}
                           activePath={activeDoc?.path}
                           setActivePath={setActiveDocument}
-                          moveDocument={moveDocument}
                           agentJob={chapterAgentJobsByPath.get(doc.path)}
                           showDocumentHover={showDocumentHover}
                           hideDocumentHover={() => setHoveredDocument(null)}
@@ -1161,7 +1157,6 @@ function App() {
               documents={sidebarGroups.unpartedChapters}
               activePath={activeDoc?.path}
               setActivePath={setActiveDocument}
-              moveDocument={moveDocument}
               chapterAgentJobsByPath={chapterAgentJobsByPath}
               showDocumentHover={showDocumentHover}
               hideDocumentHover={() => setHoveredDocument(null)}
@@ -1171,7 +1166,6 @@ function App() {
               documents={sidebarGroups.notes}
               activePath={activeDoc?.path}
               setActivePath={setActiveDocument}
-              moveDocument={moveDocument}
               chapterAgentJobsByPath={chapterAgentJobsByPath}
               showDocumentHover={showDocumentHover}
               hideDocumentHover={() => setHoveredDocument(null)}
@@ -1257,6 +1251,7 @@ function App() {
               ref={documentRef}
               className="document"
               onMouseUp={refreshDocumentSelection}
+              onDoubleClick={selectDocumentBlockFromDoubleClick}
               onKeyUp={refreshDocumentSelection}
               onClick={focusThreadFromDocument}
               dangerouslySetInnerHTML={{ __html: documentHtml }}
@@ -1561,7 +1556,6 @@ function DocumentGroup({
   documents,
   activePath,
   setActivePath,
-  moveDocument,
   chapterAgentJobsByPath,
   showDocumentHover,
   hideDocumentHover
@@ -1570,7 +1564,6 @@ function DocumentGroup({
   documents: DocumentMeta[];
   activePath?: string;
   setActivePath: (path: string) => void;
-  moveDocument: (path: string, direction: -1 | 1) => void;
   chapterAgentJobsByPath: Map<string, AgentJob>;
   showDocumentHover: (doc: DocumentMeta, event: React.SyntheticEvent<HTMLElement>) => void;
   hideDocumentHover: () => void;
@@ -1585,7 +1578,6 @@ function DocumentGroup({
           doc={doc}
           activePath={activePath}
           setActivePath={setActivePath}
-          moveDocument={moveDocument}
           agentJob={chapterAgentJobsByPath.get(doc.path)}
           showDocumentHover={showDocumentHover}
           hideDocumentHover={hideDocumentHover}
@@ -1599,7 +1591,6 @@ function DocumentButton({
   doc,
   activePath,
   setActivePath,
-  moveDocument,
   agentJob,
   showDocumentHover,
   hideDocumentHover
@@ -1607,7 +1598,6 @@ function DocumentButton({
   doc: DocumentMeta;
   activePath?: string;
   setActivePath: (path: string) => void;
-  moveDocument: (path: string, direction: -1 | 1) => void;
   agentJob?: AgentJob;
   showDocumentHover: (doc: DocumentMeta, event: React.SyntheticEvent<HTMLElement>) => void;
   hideDocumentHover: () => void;
@@ -1626,7 +1616,6 @@ function DocumentButton({
         {doc.type === "chapter" && <ChapterAgentIndicator job={agentJob} />}
         <span className="document-title">{doc.title}</span>
       </button>
-      <ReorderControls moveUp={() => moveDocument(doc.path, -1)} moveDown={() => moveDocument(doc.path, 1)} />
     </div>
   );
 }
@@ -1655,32 +1644,12 @@ function ChapterAgentIndicator({ job }: { job?: AgentJob }) {
   );
 }
 
-function ReorderControls({ moveUp, moveDown }: { moveUp: () => void; moveDown: () => void }) {
+function ModelAvatar({ providerId, label }: { providerId: string; label: string }) {
+  const Icon = providerId === "codexCli" ? Terminal : providerId === "claudeCode" ? Sparkles : Bot;
   return (
-    <div className="reorder-controls">
-      <button
-        className="icon-button"
-        onClick={(event) => {
-          event.stopPropagation();
-          moveUp();
-        }}
-        title="Move up"
-        aria-label="Move up"
-      >
-        <ArrowUp size={12} />
-      </button>
-      <button
-        className="icon-button"
-        onClick={(event) => {
-          event.stopPropagation();
-          moveDown();
-        }}
-        title="Move down"
-        aria-label="Move down"
-      >
-        <ArrowDown size={12} />
-      </button>
-    </div>
+    <span className={`model-avatar model-avatar-${providerId}`} title={label} aria-label={label}>
+      <Icon size={16} strokeWidth={2.2} />
+    </span>
   );
 }
 
@@ -1823,7 +1792,6 @@ function ThreadCard({
   const agentResponseItems = thread.items.filter(
     (item) => item.type === "comment" && item.id !== requestItem?.id && agentIds.has(item.actorId)
   );
-  const requestActorName = actorNameById.get(requestItem?.actorId ?? "") ?? "End-user";
   const requestedAgentNames = new Set(
     agentRequestItems
       .map((item) => agentOptions.find((agent) => item.body.includes(agent.name))?.name)
@@ -1832,30 +1800,39 @@ function ThreadCard({
   const latestJobByProvider = latestAgentJobByProvider(agentJobs);
   return (
     <section className={focused ? "focused thread-card" : "thread-card"} onClick={focus}>
-      <div className="comment-head">
-        <span className="comment-avatar">{initials(requestActorName)}</span>
-        <div>
-          <strong>{requestActorName}</strong>
+      <div className="user-request-bubble">
+        <button
+          className="thread-dismiss-button icon-button"
+          onClick={(event) => {
+            event.stopPropagation();
+            setStatus(thread, "removed");
+          }}
+          title="Remove from view"
+          aria-label="Remove request from view"
+        >
+          <X size={14} />
+        </button>
+        <div className="request-meta">
           <small>{formatTime(requestItem?.createdAt ?? thread.createdAt)}</small>
+          {thread.status === "stale" && <span className="thread-state">stale</span>}
         </div>
-        {thread.status === "stale" && <span className="thread-state">stale</span>}
+        {thread.anchor.selectedText && <blockquote>{thread.anchor.selectedText}</blockquote>}
+        <p className="request-body">{requestItem?.body}</p>
       </div>
-      {thread.anchor.selectedText && <blockquote>{thread.anchor.selectedText}</blockquote>}
-      <p className="request-body">{requestItem?.body}</p>
       {agentResponseItems.length > 0 && (
         <div className="agent-responses">
           {agentResponseItems.map((item) => {
             const actorName = actorNameById.get(item.actorId) ?? formatProviderName(item.actorId);
             return (
               <div key={item.id} className="agent-response">
-                <div className="comment-head agent-response-head">
-                  <span className="comment-avatar">{initials(actorName)}</span>
-                  <div>
+                <ModelAvatar providerId={item.actorId} label={actorName} />
+                <div className="agent-message">
+                  <div className="agent-response-head">
                     <strong>{actorName}</strong>
                     <small>{formatTime(item.createdAt)}</small>
                   </div>
+                  <MarkdownBlock className="agent-response-body" content={item.body} />
                 </div>
-                <MarkdownBlock className="agent-response-body" content={item.body} />
               </div>
             );
           })}
@@ -2428,13 +2405,13 @@ function isAgentJobActive(status: AgentJobStatus) {
   return status === "queued" || status === "running";
 }
 
-function sidebarChapterAgentJobsByPath(jobs: AgentJob[]) {
+function sidebarChapterAgentJobsByPath(jobs: AgentJob[], seenCompletedJobIds: Set<string>) {
   const jobsByPath = new Map<string, AgentJob>();
   const seenPaths = new Set<string>();
   for (const job of sortAgentJobs(jobs)) {
     if (seenPaths.has(job.documentPath)) continue;
     seenPaths.add(job.documentPath);
-    if (isAgentJobActive(job.status) || job.status === "completed") {
+    if (isAgentJobActive(job.status) || (job.status === "completed" && !seenCompletedJobIds.has(job.id))) {
       jobsByPath.set(job.documentPath, job);
     }
   }
@@ -2531,62 +2508,6 @@ function createProposalId() {
   return typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `proposal-${Date.now()}`;
 }
 
-function reorderById<T extends { id: string; order: number }>(items: T[], id: string, direction: -1 | 1) {
-  const sorted = items.slice().sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
-  const index = sorted.findIndex((item) => item.id === id);
-  const targetIndex = index + direction;
-  if (index < 0 || targetIndex < 0 || targetIndex >= sorted.length) return null;
-  const [item] = sorted.splice(index, 1);
-  sorted.splice(targetIndex, 0, item);
-  return sorted.map((entry, order) => ({ ...entry, order }));
-}
-
-function reorderDocumentByPath(documents: SettingsState["documents"], path: string, direction: -1 | 1) {
-  const document = documents.find((doc) => doc.path === path);
-  if (!document) return null;
-  const groupKey = documentGroupKey(document);
-  const group = documents
-    .filter((doc) => documentGroupKey(doc) === groupKey)
-    .sort((a, b) => a.order - b.order || a.path.localeCompare(b.path));
-  const index = group.findIndex((doc) => doc.path === path);
-  const targetIndex = index + direction;
-  if (index < 0 || targetIndex < 0 || targetIndex >= group.length) return null;
-  const currentOrder = group[index].order;
-  const targetOrder = group[targetIndex].order;
-  return normalizeDocumentOrders(
-    documents.map((doc) => {
-      if (doc.path === group[index].path) return { ...doc, order: targetOrder };
-      if (doc.path === group[targetIndex].path) return { ...doc, order: currentOrder };
-      return doc;
-    })
-  );
-}
-
-function normalizeSidebarOrder(settings: SettingsState): SettingsState {
-  return {
-    ...settings,
-    parts: (settings.parts ?? []).slice().sort((a, b) => a.order - b.order || a.title.localeCompare(b.title)).map((part, order) => ({ ...part, order })),
-    documents: normalizeDocumentOrders(settings.documents)
-  };
-}
-
-function normalizeDocumentOrders(documents: SettingsState["documents"]) {
-  return documents
-    .slice()
-    .sort((a, b) => documentTypeOrder(a) - documentTypeOrder(b) || a.order - b.order || a.path.localeCompare(b.path))
-    .map((doc, order) => ({ ...doc, order }));
-}
-
-function documentGroupKey(document: Pick<DocumentMeta, "type" | "partId">) {
-  return `${document.type}:${document.type === "chapter" ? document.partId ?? "unparted" : ""}`;
-}
-
-function documentTypeOrder(document: Pick<DocumentMeta, "type">) {
-  if (document.type === "summary") return 0;
-  if (document.type === "chapter") return 1;
-  return 2;
-}
-
 function sortDocuments(a: Pick<DocumentMeta, "order" | "title" | "path">, b: Pick<DocumentMeta, "order" | "title" | "path">) {
   return a.order - b.order || a.title.localeCompare(b.title) || a.path.localeCompare(b.path);
 }
@@ -2642,6 +2563,23 @@ function readSidebarWidths() {
 
 function readReaderFontSize() {
   return clamp(Number(localStorage.getItem(READER_FONT_SIZE_KEY)) || 20, 16, 28);
+}
+
+function readSeenCompletedChapterJobIds() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SEEN_COMPLETED_CHAPTER_JOBS_KEY) ?? "[]");
+    return new Set(Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string") : []);
+  } catch {
+    return new Set<string>();
+  }
+}
+
+function writeSeenCompletedChapterJobIds(ids: Set<string>) {
+  try {
+    localStorage.setItem(SEEN_COMPLETED_CHAPTER_JOBS_KEY, JSON.stringify([...ids]));
+  } catch {
+    // Local storage may be unavailable in private or restricted browser contexts.
+  }
 }
 
 function clamp(value: number, min: number, max: number) {

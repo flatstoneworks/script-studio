@@ -33,7 +33,8 @@ const BOOKTOOL_DIR = ".booktool";
 const EVENTS_FILE = path.join(BOOKTOOL_DIR, "events.jsonl");
 const SETTINGS_FILE = path.join(BOOKTOOL_DIR, "settings.json");
 const INDEX_DIR = path.join(BOOKTOOL_DIR, "indexes");
-const THREADS_FILE = path.join(INDEX_DIR, "threads.json");
+const THREADS_DIR = path.join(BOOKTOOL_DIR, "threads");
+const LEGACY_THREADS_FILE = path.join(INDEX_DIR, "threads.json");
 const VERSIONS_FILE = path.join(INDEX_DIR, "versions.json");
 const AGENT_JOBS_FILE = path.join(INDEX_DIR, "agent-jobs.json");
 const LOCAL_SETTINGS_FILE = path.join(BOOKTOOL_DIR, "local-settings.json");
@@ -52,6 +53,7 @@ export class BookService {
     await fs.mkdir(repoPath, { recursive: true });
     await this.ensureGit(repoPath);
     await fs.mkdir(path.join(repoPath, INDEX_DIR), { recursive: true });
+    await fs.mkdir(path.join(repoPath, THREADS_DIR), { recursive: true });
     await this.ensureLocalIgnore(repoPath);
 
     const summaryPath = path.join(repoPath, "summary.md");
@@ -71,7 +73,6 @@ export class BookService {
     };
 
     await writeJson(path.join(repoPath, SETTINGS_FILE), settings);
-    await writeJson(path.join(repoPath, THREADS_FILE), []);
     await writeJson(path.join(repoPath, VERSIONS_FILE), []);
     await writeJson(path.join(repoPath, AGENT_JOBS_FILE), []);
     await this.appendEvent(repoPath, "repo_created", settings.currentActorId, { title });
@@ -353,7 +354,7 @@ export class BookService {
     thread.updatedAt = new Date().toISOString();
     await this.writeThreads(threads);
     await this.appendEvent(repoPath, "thread_status_changed", settings.currentActorId, { threadId, status });
-    await this.commit(repoPath, `Set thread ${threadId} ${status}`);
+    await this.commit(repoPath, status === "removed" ? `Remove thread ${threadId} from view` : `Set thread ${threadId} ${status}`);
     return this.getState();
   }
 
@@ -666,7 +667,12 @@ export class BookService {
         mode: job.mode,
         changedPaths: editedDocument ? [job.documentPath] : []
       });
-      await this.commitPaths(repoPath, `Complete agent request ${jobId}`, [THREADS_FILE, AGENT_JOBS_FILE, EVENTS_FILE]);
+      await this.commitPaths(repoPath, `Complete agent request ${jobId}`, [
+        THREADS_DIR,
+        LEGACY_THREADS_FILE,
+        AGENT_JOBS_FILE,
+        EVENTS_FILE
+      ]);
     } catch (error) {
       const failedAt = new Date().toISOString();
       jobs = await this.readAgentJobsAt(repoPath);
@@ -788,7 +794,13 @@ export class BookService {
   }
 
   private async readThreadsAt(repoPath: string) {
-    return readJson<Thread[]>(path.join(repoPath, THREADS_FILE), []);
+    const threadsDir = path.join(repoPath, THREADS_DIR);
+    const threads = await readThreadFiles(threadsDir);
+    const legacyThreads = await readJson<Thread[]>(path.join(repoPath, LEGACY_THREADS_FILE), []);
+    if (!threads.length) return sortThreads(legacyThreads);
+    const byId = new Map(legacyThreads.map((thread) => [thread.id, thread]));
+    for (const thread of threads) byId.set(thread.id, thread);
+    return sortThreads([...byId.values()]);
   }
 
   private async writeThreads(threads: Thread[]) {
@@ -796,7 +808,23 @@ export class BookService {
   }
 
   private async writeThreadsAt(repoPath: string, threads: Thread[]) {
-    await writeJson(path.join(repoPath, THREADS_FILE), threads);
+    const threadsDir = path.join(repoPath, THREADS_DIR);
+    await fs.mkdir(threadsDir, { recursive: true });
+
+    const fileNames = new Set<string>();
+    for (const thread of threads) {
+      const fileName = threadFileName(thread.id);
+      fileNames.add(fileName);
+      await writeJson(path.join(threadsDir, fileName), thread);
+    }
+
+    const entries = await fs.readdir(threadsDir, { withFileTypes: true });
+    await Promise.all(
+      entries
+        .filter((entry) => entry.isFile() && entry.name.endsWith(".json") && !fileNames.has(entry.name))
+        .map((entry) => fs.rm(path.join(threadsDir, entry.name), { force: true }))
+    );
+    await fs.rm(path.join(repoPath, LEGACY_THREADS_FILE), { force: true });
   }
 
   private async readVersions() {
@@ -970,7 +998,9 @@ export class BookService {
   private async commitPaths(repoPath: string, message: string, relativePaths: string[]) {
     const uniquePaths = Array.from(new Set(relativePaths));
     if (!uniquePaths.length) return;
-    await execFileAsync("git", ["add", "--", ...uniquePaths], { cwd: repoPath });
+    const stagePaths = await stageableGitPaths(repoPath, uniquePaths);
+    if (!stagePaths.length) return;
+    await execFileAsync("git", ["add", "-A", "--", ...stagePaths], { cwd: repoPath });
     try {
       await execFileAsync("git", ["diff", "--cached", "--quiet"], { cwd: repoPath });
       await this.markKnownGitState(repoPath);
@@ -1406,6 +1436,31 @@ function findThread(threads: Thread[], threadId: string) {
   return thread;
 }
 
+async function readThreadFiles(threadsDir: string) {
+  if (!(await exists(threadsDir))) return [];
+  const entries = await fs.readdir(threadsDir, { withFileTypes: true });
+  return Promise.all(
+    entries
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+      .map((entry) => readJson<Thread>(path.join(threadsDir, entry.name)))
+  );
+}
+
+function threadFileName(threadId: string) {
+  return `${encodeURIComponent(threadId)}.json`;
+}
+
+function sortThreads(threads: Thread[]) {
+  return threads
+    .slice()
+    .sort(
+      (a, b) =>
+        new Date(b.updatedAt ?? b.createdAt).getTime() - new Date(a.updatedAt ?? a.createdAt).getTime() ||
+        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime() ||
+        a.id.localeCompare(b.id)
+    );
+}
+
 function findAgentJob(jobs: AgentJob[], jobId: string) {
   const job = jobs.find((candidate) => candidate.id === jobId);
   if (!job) throw new Error("Agent job not found.");
@@ -1714,6 +1769,23 @@ async function exists(filePath: string) {
   } catch {
     return false;
   }
+}
+
+async function stageableGitPaths(repoPath: string, relativePaths: string[]) {
+  const stagePaths: string[] = [];
+  for (const relativePath of relativePaths) {
+    if (await exists(path.join(repoPath, relativePath))) {
+      stagePaths.push(relativePath);
+      continue;
+    }
+    try {
+      await execFileAsync("git", ["ls-files", "--error-unmatch", "--", relativePath], { cwd: repoPath });
+      stagePaths.push(relativePath);
+    } catch {
+      // Missing and untracked paths cannot be passed to git add.
+    }
+  }
+  return stagePaths;
 }
 
 async function readJson<T>(filePath: string, fallback?: T): Promise<T> {

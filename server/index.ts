@@ -16,7 +16,7 @@ app.use(cors());
 app.use(express.json({ limit: "25mb" }));
 
 const documentType = z.enum(["summary", "chapter", "note"]);
-const status = z.enum(["open", "in_discussion", "accepted", "rejected", "resolved", "superseded", "stale"]);
+const status = z.enum(["open", "in_discussion", "accepted", "rejected", "resolved", "superseded", "stale", "removed"]);
 const agentRequestMode = z.enum(["ask", "edit"]);
 const proposalOperation = z.enum([
   "replace_selection",

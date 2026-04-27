@@ -13,7 +13,7 @@ Implemented or scaffolded:
 - Fixed repo convention using markdown documents plus `.booktool` metadata.
 - Git initialization and automatic commits for meaningful service actions.
 - `.booktool/events.jsonl` append-only event log.
-- Derived metadata indexes for threads, versions, and agent jobs.
+- One JSON file per comment/request thread, plus derived indexes for versions and agent jobs.
 - Collapsible, resizable document sidebar.
 - Rendered markdown document reader.
 - Basic full-text search across loaded markdown documents.
@@ -56,13 +56,14 @@ book-repo/
   .booktool/
     events.jsonl
     settings.json
+    threads/
+      thread-id.json
     indexes/
-      threads.json
       versions.json
       agent-jobs.json
 ```
 
-Markdown files hold manuscript content. `.booktool` holds product metadata and derived indexes. Git is intentionally invisible in the UI, but every meaningful action is committed so the repo remains auditable and portable.
+Markdown files hold manuscript content. `.booktool` holds product metadata, per-thread comment records, and derived indexes. Git is intentionally invisible in the UI, but every meaningful action is committed so the repo remains auditable and portable.
 
 Document types are lightweight:
 
@@ -171,4 +172,3 @@ Current server routes include:
 ## Sample Book Repo
 
 The workspace includes `humanoid-robots-book/`, a Script Studio book repo with imported chapter markdown files and `.booktool` metadata. It is useful for testing document navigation, rendered reading, search, comments, metadata, and export stubs.
-

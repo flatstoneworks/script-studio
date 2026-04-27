@@ -7,7 +7,8 @@ export type ThreadStatus =
   | "rejected"
   | "resolved"
   | "superseded"
-  | "stale";
+  | "stale"
+  | "removed";
 export type ThreadItemType = "comment" | "question" | "ai_request" | "proposal" | "decision";
 export type AnchorType = "selection" | "block" | "document" | "proposal";
 export type AgentJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
