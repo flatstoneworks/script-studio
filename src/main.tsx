@@ -219,6 +219,19 @@ interface DocumentHighlight {
   id: string;
   text: string;
   active: boolean;
+  variant?: "thread" | "draft";
+}
+
+interface SelectionToolbarState {
+  selectedText: string;
+  top: number;
+  left: number;
+  placement: "side" | "above";
+}
+
+interface SelectionCommentDraft {
+  selectedText: string;
+  documentPath: string;
 }
 
 const api = {
@@ -241,18 +254,20 @@ const SIDEBAR_WIDTHS_KEY = "script-studio.sidebarWidths";
 const READER_FONT_SIZE_KEY = "script-studio.readerFontSize";
 
 function App() {
+  const documentRef = React.useRef<HTMLElement | null>(null);
+  const selectionToolbarRef = React.useRef<HTMLDivElement | null>(null);
+  const selectionCommentComposerRef = React.useRef<HTMLElement | null>(null);
+  const selectionCommentInputRef = React.useRef<HTMLTextAreaElement | null>(null);
   const [state, setState] = React.useState<BookState | null>(null);
   const [activePath, setActivePath] = React.useState<string>("");
   const [repoPath, setRepoPath] = React.useState(DEFAULT_REPO_PATH);
   const [title, setTitle] = React.useState(DEFAULT_BOOK_TITLE);
   const [error, setError] = React.useState("");
   const [query, setQuery] = React.useState("");
-  const [selectedText, setSelectedText] = React.useState("");
   const [leftOpen, setLeftOpen] = React.useState(true);
   const [leftPreviewOpen, setLeftPreviewOpen] = React.useState(false);
   const [rightOpen, setRightOpen] = React.useState(true);
   const [theme, setTheme] = React.useState<"dark" | "light">("dark");
-  const [body, setBody] = React.useState("");
   const [focusedThreadId, setFocusedThreadId] = React.useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [repoSwitcherOpen, setRepoSwitcherOpen] = React.useState(false);
@@ -265,6 +280,10 @@ function App() {
   const [resizingSidebar, setResizingSidebar] = React.useState<"left" | "right" | null>(null);
   const [readerFontSize, setReaderFontSize] = React.useState(() => readReaderFontSize());
   const [readerAtTop, setReaderAtTop] = React.useState(true);
+  const [selectionToolbar, setSelectionToolbar] = React.useState<SelectionToolbarState | null>(null);
+  const [selectionCommentDraft, setSelectionCommentDraft] = React.useState<SelectionCommentDraft | null>(null);
+  const [selectionComment, setSelectionComment] = React.useState("");
+  const [selectionAction, setSelectionAction] = React.useState<"comment" | "fact-check" | null>(null);
   const [hoveredDocument, setHoveredDocument] = React.useState<{ doc: DocumentMeta; top: number; left: number } | null>(null);
 
   React.useEffect(() => {
@@ -334,10 +353,65 @@ function App() {
     }) ?? [];
 
   React.useEffect(() => {
+    clearSelectionToolbar();
+    clearSelectionCommentDraft();
+  }, [activeDoc?.path, settingsOpen]);
+
+  React.useEffect(() => {
     if (focusedThreadId && !visibleThreads.some((thread) => thread.id === focusedThreadId)) {
       setFocusedThreadId(null);
     }
   }, [focusedThreadId, visibleThreads]);
+
+  React.useEffect(() => {
+    if (!selectionToolbar) return;
+    function onPointerDown(event: PointerEvent) {
+      const target = event.target instanceof Node ? event.target : null;
+      if (!target) return;
+      if (selectionToolbarRef.current?.contains(target)) return;
+      if (documentRef.current?.contains(target)) return;
+      clearSelectionToolbar();
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") clearSelectionToolbar();
+    }
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [selectionToolbar]);
+
+  React.useEffect(() => {
+    if (!selectionCommentDraft) return;
+    function onPointerDown(event: PointerEvent) {
+      const target = event.target instanceof Node ? event.target : null;
+      if (!target) return;
+      if (selectionCommentComposerRef.current?.contains(target)) return;
+      if (target instanceof Element && target.closest(".selection-draft-anchor")) return;
+      clearSelectionCommentDraft();
+      window.getSelection()?.removeAllRanges();
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        clearSelectionCommentDraft();
+        window.getSelection()?.removeAllRanges();
+      }
+    }
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [selectionCommentDraft]);
+
+  React.useEffect(() => {
+    if (!selectionCommentDraft || !rightOpen) return;
+    const frame = window.requestAnimationFrame(() => selectionCommentInputRef.current?.focus());
+    return () => window.cancelAnimationFrame(frame);
+  }, [selectionCommentDraft, rightOpen]);
 
   const agentOptions = React.useMemo(
     () => buildAgentOptions(state?.integrations.aiProviders, state?.settings),
@@ -351,6 +425,10 @@ function App() {
     return new Map(entries);
   }, [state?.settings.actors, state?.settings.aiProviders]);
   const hasActiveAgentJobs = state?.agentJobs.some((job) => isAgentJobActive(job.status)) ?? false;
+  const chapterAgentJobsByPath = React.useMemo(
+    () => sidebarChapterAgentJobsByPath(state?.agentJobs ?? []),
+    [state?.agentJobs]
+  );
   const pendingDocumentChanges =
     state?.pendingChanges.filter((change) => state.settings.documents.some((doc) => doc.path === change.path)) ?? [];
   const hasPendingDocumentChanges = pendingDocumentChanges.length > 0;
@@ -371,10 +449,19 @@ function App() {
       .map((thread) => ({
         id: thread.id,
         text: thread.anchor.selectedText ?? "",
-        active: thread.id === focusedThreadId
+        active: thread.id === focusedThreadId,
+        variant: "thread"
       }));
+    if (selectionCommentDraft && selectionCommentDraft.documentPath === activeDoc?.path) {
+      highlights.unshift({
+        id: "selection-draft",
+        text: selectionCommentDraft.selectedText,
+        active: true,
+        variant: "draft"
+      });
+    }
     return renderDocumentHtml(activeDoc?.content ?? "", highlights);
-  }, [activeDoc?.content, focusedThreadId, visibleThreads]);
+  }, [activeDoc?.content, activeDoc?.path, focusedThreadId, selectionCommentDraft, visibleThreads]);
 
   const searchResults = React.useMemo(() => {
     if (!state || !query.trim()) return [];
@@ -556,42 +643,6 @@ function App() {
     }
   }
 
-  async function submitThread() {
-    const requestBody = body.trim();
-    const anchorText = selectedText.trim();
-    if (!activeDoc || !requestBody || !anchorText) return;
-    const anchor: Anchor = {
-      type: "selection",
-      documentPath: activeDoc.path,
-      selectedText: anchorText
-    };
-    try {
-      const next = await api.request<BookState>("/api/threads", {
-        method: "POST",
-        body: JSON.stringify({
-          documentPath: activeDoc.path,
-          anchor,
-          body: requestBody,
-          itemType: "comment"
-        })
-      });
-      const createdThread =
-        next.threads.find(
-          (thread) =>
-            thread.documentPath === activeDoc.path &&
-            thread.anchor.selectedText === anchorText &&
-            thread.items[0]?.body === requestBody
-        ) ?? next.threads[0];
-      await load(next);
-      setFocusedThreadId(createdThread?.id ?? null);
-      setBody("");
-      setSelectedText("");
-      window.getSelection()?.removeAllRanges();
-    } catch (err) {
-      setError(errorMessage(err));
-    }
-  }
-
   async function submitHumanProposal(thread: Thread, input: { operation: Operation; replacement?: string; rationale?: string }) {
     const rationale = input.rationale?.trim();
     try {
@@ -768,13 +819,97 @@ function App() {
   function handleReaderScroll(event: React.UIEvent<HTMLElement>) {
     const isAtTop = event.currentTarget.scrollTop <= 8;
     setReaderAtTop((current) => (current === isAtTop ? current : isAtTop));
+    if (selectionToolbar) {
+      refreshDocumentSelection();
+    }
   }
 
-  function captureSelection() {
-    const nextSelection = window.getSelection()?.toString().trim() ?? "";
-    if (!nextSelection) return;
-    setSelectedText(nextSelection);
+  function clearSelectionToolbar() {
+    setSelectionToolbar(null);
+  }
+
+  function clearSelectionCommentDraft() {
+    setSelectionCommentDraft(null);
+    setSelectionComment("");
+    setSelectionAction(null);
+  }
+
+  function refreshDocumentSelection() {
+    const nextSelection = getDocumentSelectionToolbarState(activeDoc, documentRef.current);
+    if (!nextSelection) {
+      clearSelectionToolbar();
+      return;
+    }
+    setSelectionToolbar(nextSelection);
     setFocusedThreadId(null);
+  }
+
+  function openSelectionComment() {
+    if (!activeDoc || !selectionToolbar) return;
+    setSelectionCommentDraft({
+      documentPath: activeDoc.path,
+      selectedText: selectionToolbar.selectedText
+    });
+    setSelectionComment("");
+    setRightOpen(true);
+    clearSelectionToolbar();
+  }
+
+  async function submitSelectionComment() {
+    await submitSelectionThread({
+      body: selectionComment,
+      itemType: "comment",
+      action: "comment"
+    });
+  }
+
+  async function submitFactCheck() {
+    await submitSelectionThread({
+      body: "Fact check this selection for accuracy and flag anything that needs a source or correction.",
+      itemType: "question",
+      action: "fact-check"
+    });
+  }
+
+  async function submitSelectionThread(input: { body: string; itemType: ThreadItem["type"]; action: "comment" | "fact-check" }) {
+    const requestBody = input.body.trim();
+    const documentPath = input.action === "comment" ? selectionCommentDraft?.documentPath : activeDoc?.path;
+    const anchorText =
+      (input.action === "comment" ? selectionCommentDraft?.selectedText : selectionToolbar?.selectedText)?.trim() ?? "";
+    if (!documentPath || !requestBody || !anchorText || selectionAction) return;
+    const anchor: Anchor = {
+      type: "selection",
+      documentPath,
+      selectedText: anchorText
+    };
+    setSelectionAction(input.action);
+    try {
+      const next = await api.request<BookState>("/api/threads", {
+        method: "POST",
+        body: JSON.stringify({
+          documentPath,
+          anchor,
+          body: requestBody,
+          itemType: input.itemType
+        })
+      });
+      const createdThread =
+        next.threads.find(
+          (thread) =>
+            thread.documentPath === documentPath &&
+            thread.anchor.selectedText === anchorText &&
+            thread.items[0]?.body === requestBody
+        ) ?? next.threads[0];
+      await load(next);
+      setFocusedThreadId(createdThread?.id ?? null);
+      setRightOpen(true);
+      clearSelectionToolbar();
+      clearSelectionCommentDraft();
+      window.getSelection()?.removeAllRanges();
+    } catch (err) {
+      setError(errorMessage(err));
+      setSelectionAction(null);
+    }
   }
 
   function focusThreadFromDocument(event: React.MouseEvent<HTMLElement>) {
@@ -985,6 +1120,7 @@ function App() {
               activePath={activeDoc?.path}
               setActivePath={setActiveDocument}
               moveDocument={moveDocument}
+              chapterAgentJobsByPath={chapterAgentJobsByPath}
               showDocumentHover={showDocumentHover}
               hideDocumentHover={() => setHoveredDocument(null)}
             />
@@ -1010,6 +1146,7 @@ function App() {
                           activePath={activeDoc?.path}
                           setActivePath={setActiveDocument}
                           moveDocument={moveDocument}
+                          agentJob={chapterAgentJobsByPath.get(doc.path)}
                           showDocumentHover={showDocumentHover}
                           hideDocumentHover={() => setHoveredDocument(null)}
                         />
@@ -1025,6 +1162,7 @@ function App() {
               activePath={activeDoc?.path}
               setActivePath={setActiveDocument}
               moveDocument={moveDocument}
+              chapterAgentJobsByPath={chapterAgentJobsByPath}
               showDocumentHover={showDocumentHover}
               hideDocumentHover={() => setHoveredDocument(null)}
             />
@@ -1034,6 +1172,7 @@ function App() {
               activePath={activeDoc?.path}
               setActivePath={setActiveDocument}
               moveDocument={moveDocument}
+              chapterAgentJobsByPath={chapterAgentJobsByPath}
               showDocumentHover={showDocumentHover}
               hideDocumentHover={() => setHoveredDocument(null)}
             />
@@ -1115,10 +1254,21 @@ function App() {
             />
           ) : (
             <article
+              ref={documentRef}
               className="document"
-              onMouseUp={captureSelection}
+              onMouseUp={refreshDocumentSelection}
+              onKeyUp={refreshDocumentSelection}
               onClick={focusThreadFromDocument}
               dangerouslySetInnerHTML={{ __html: documentHtml }}
+            />
+          )}
+          {selectionToolbar && !settingsOpen && (
+            <SelectionToolbar
+              ref={selectionToolbarRef}
+              toolbar={selectionToolbar}
+              pendingAction={selectionAction}
+              addComment={openSelectionComment}
+              factCheck={submitFactCheck}
             />
           )}
           {folderPickerOpen && (
@@ -1134,21 +1284,18 @@ function App() {
         </section>
 
         <aside className="right-pane">
-          <div className="request-composer">
-            <div className="request-composer-title">
-              <MessageSquarePlus size={16} />
-              <span>New request</span>
-            </div>
-            {selectedText ? (
-              <blockquote className="selection-preview">{selectedText}</blockquote>
-            ) : (
-              <p className="empty-selection">Select text in the manuscript.</p>
-            )}
-            <textarea value={body} onChange={(event) => setBody(event.target.value)} placeholder="Add the end-user request..." />
-            <button onClick={submitThread} disabled={!selectedText.trim() || !body.trim()}>
-              Attach request
-            </button>
-          </div>
+          {selectionCommentDraft && (
+            <SelectionCommentComposer
+              sectionRef={selectionCommentComposerRef}
+              textareaRef={selectionCommentInputRef}
+              selectedText={selectionCommentDraft.selectedText}
+              comment={selectionComment}
+              pending={selectionAction === "comment"}
+              setComment={setSelectionComment}
+              submit={submitSelectionComment}
+              cancel={clearSelectionCommentDraft}
+            />
+          )}
           <div className="threads">
             {visibleThreads.length === 0 && <div className="empty-thread-list">No open requests for this document.</div>}
             {visibleThreads.map((thread) => (
@@ -1415,6 +1562,7 @@ function DocumentGroup({
   activePath,
   setActivePath,
   moveDocument,
+  chapterAgentJobsByPath,
   showDocumentHover,
   hideDocumentHover
 }: {
@@ -1423,6 +1571,7 @@ function DocumentGroup({
   activePath?: string;
   setActivePath: (path: string) => void;
   moveDocument: (path: string, direction: -1 | 1) => void;
+  chapterAgentJobsByPath: Map<string, AgentJob>;
   showDocumentHover: (doc: DocumentMeta, event: React.SyntheticEvent<HTMLElement>) => void;
   hideDocumentHover: () => void;
 }) {
@@ -1437,6 +1586,7 @@ function DocumentGroup({
           activePath={activePath}
           setActivePath={setActivePath}
           moveDocument={moveDocument}
+          agentJob={chapterAgentJobsByPath.get(doc.path)}
           showDocumentHover={showDocumentHover}
           hideDocumentHover={hideDocumentHover}
         />
@@ -1450,6 +1600,7 @@ function DocumentButton({
   activePath,
   setActivePath,
   moveDocument,
+  agentJob,
   showDocumentHover,
   hideDocumentHover
 }: {
@@ -1457,6 +1608,7 @@ function DocumentButton({
   activePath?: string;
   setActivePath: (path: string) => void;
   moveDocument: (path: string, direction: -1 | 1) => void;
+  agentJob?: AgentJob;
   showDocumentHover: (doc: DocumentMeta, event: React.SyntheticEvent<HTMLElement>) => void;
   hideDocumentHover: () => void;
 }) {
@@ -1471,11 +1623,35 @@ function DocumentButton({
         onBlur={hideDocumentHover}
       >
         {doc.type !== "chapter" && <Icon className="document-icon" size={17} />}
-        {doc.type === "chapter" && <span className="chapter-number">{doc.order + 1}</span>}
+        {doc.type === "chapter" && <ChapterAgentIndicator job={agentJob} />}
         <span className="document-title">{doc.title}</span>
       </button>
       <ReorderControls moveUp={() => moveDocument(doc.path, -1)} moveDown={() => moveDocument(doc.path, 1)} />
     </div>
+  );
+}
+
+function ChapterAgentIndicator({ job }: { job?: AgentJob }) {
+  const active = job ? isAgentJobActive(job.status) : false;
+  const completed = job?.status === "completed";
+  const progress = job && active ? Math.max(8, clamp(job.progress, 0, 100)) : 0;
+  const className = ["chapter-agent-indicator", active ? "is-active" : "", completed ? "is-complete" : ""]
+    .filter(Boolean)
+    .join(" ");
+  let title: string | undefined;
+  if (job && active) {
+    title = `${job.providerName} ${job.status === "queued" ? "queued" : `running ${Math.round(job.progress)}%`}`;
+  } else if (job && completed) {
+    title = `${job.providerName} finished`;
+  }
+
+  return (
+    <span
+      className={className}
+      style={active ? ({ "--chapter-agent-progress": `${progress}%` } as React.CSSProperties) : undefined}
+      title={title}
+      aria-hidden="true"
+    />
   );
 }
 
@@ -1519,6 +1695,98 @@ function DocumentHoverCard({ hover }: { hover: { doc: DocumentMeta; top: number;
   );
 }
 
+function SelectionCommentComposer({
+  sectionRef,
+  textareaRef,
+  selectedText,
+  comment,
+  pending,
+  setComment,
+  submit,
+  cancel
+}: {
+  sectionRef: React.RefObject<HTMLElement | null>;
+  textareaRef: React.RefObject<HTMLTextAreaElement | null>;
+  selectedText: string;
+  comment: string;
+  pending: boolean;
+  setComment: (value: string) => void;
+  submit: () => void;
+  cancel: () => void;
+}) {
+  return (
+    <section ref={sectionRef} className="selection-side-composer" aria-label="Add comment to selection">
+      <div className="selection-comment-head">
+        <div>
+          <MessageSquarePlus size={15} />
+          <strong>Add comment</strong>
+        </div>
+        <button className="icon-button" onClick={cancel} title="Close" aria-label="Close comment" disabled={pending}>
+          <X size={14} />
+        </button>
+      </div>
+      <blockquote className="selection-comment-preview">{selectedText}</blockquote>
+      <textarea
+        ref={textareaRef}
+        value={comment}
+        onChange={(event) => setComment(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            cancel();
+          }
+          if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+            event.preventDefault();
+            submit();
+          }
+        }}
+        placeholder="Type a comment..."
+      />
+      <div className="selection-comment-actions">
+        <button className="secondary" onClick={cancel} disabled={pending}>
+          Cancel
+        </button>
+        <button onClick={submit} disabled={!comment.trim() || pending}>
+          {pending ? <Loader2 size={14} className="spin-icon" /> : <MessageSquarePlus size={14} />}
+          Comment
+        </button>
+      </div>
+    </section>
+  );
+}
+
+const SelectionToolbar = React.forwardRef<
+  HTMLDivElement,
+  {
+    toolbar: SelectionToolbarState;
+    pendingAction: "comment" | "fact-check" | null;
+    addComment: () => void;
+    factCheck: () => void;
+  }
+>(function SelectionToolbar({ toolbar, pendingAction, addComment, factCheck }, ref) {
+  return (
+    <div
+      ref={ref}
+      className={`selection-toolbar selection-toolbar-${toolbar.placement}`}
+      style={{ top: toolbar.top, left: toolbar.left }}
+      role="toolbar"
+      aria-label="Selection actions"
+      onMouseDown={(event) => event.stopPropagation()}
+    >
+      <div className="selection-toolbar-actions">
+        <button onMouseDown={(event) => event.preventDefault()} onClick={addComment} disabled={Boolean(pendingAction)}>
+          <MessageSquarePlus size={15} />
+          <span>Add comment</span>
+        </button>
+        <button onMouseDown={(event) => event.preventDefault()} onClick={factCheck} disabled={Boolean(pendingAction)}>
+          {pendingAction === "fact-check" ? <Loader2 size={15} className="spin-icon" /> : <CheckCircle2 size={15} />}
+          <span>Fact check</span>
+        </button>
+      </div>
+    </div>
+  );
+});
+
 function ThreadCard({
   thread,
   focused,
@@ -1551,6 +1819,10 @@ function ThreadCard({
   const requestItem = thread.items.find((item) => item.type === "comment" || item.type === "question") ?? thread.items[0];
   const proposalItems = thread.items.filter((item): item is ThreadItem & { proposal: Proposal } => Boolean(item.proposal));
   const agentRequestItems = thread.items.filter((item) => item.type === "ai_request");
+  const agentIds = new Set(agentOptions.map((agent) => agent.id));
+  const agentResponseItems = thread.items.filter(
+    (item) => item.type === "comment" && item.id !== requestItem?.id && agentIds.has(item.actorId)
+  );
   const requestActorName = actorNameById.get(requestItem?.actorId ?? "") ?? "End-user";
   const requestedAgentNames = new Set(
     agentRequestItems
@@ -1570,6 +1842,25 @@ function ThreadCard({
       </div>
       {thread.anchor.selectedText && <blockquote>{thread.anchor.selectedText}</blockquote>}
       <p className="request-body">{requestItem?.body}</p>
+      {agentResponseItems.length > 0 && (
+        <div className="agent-responses">
+          {agentResponseItems.map((item) => {
+            const actorName = actorNameById.get(item.actorId) ?? formatProviderName(item.actorId);
+            return (
+              <div key={item.id} className="agent-response">
+                <div className="comment-head agent-response-head">
+                  <span className="comment-avatar">{initials(actorName)}</span>
+                  <div>
+                    <strong>{actorName}</strong>
+                    <small>{formatTime(item.createdAt)}</small>
+                  </div>
+                </div>
+                <MarkdownBlock className="agent-response-body" content={item.body} />
+              </div>
+            );
+          })}
+        </div>
+      )}
       <div className="agent-actions">
         {agentOptions.map((agent) => {
           const latestJob = latestJobByProvider.get(agent.id);
@@ -1709,6 +2000,14 @@ function ThreadCard({
       )}
     </section>
   );
+}
+
+function MarkdownBlock({ className, content }: { className?: string; content: string }) {
+  const html = React.useMemo(() => {
+    const parsed = marked.parse(content);
+    return typeof parsed === "string" ? parsed : "";
+  }, [content]);
+  return <div className={className} dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
 function SettingsPanel({
@@ -1953,6 +2252,60 @@ function errorMessage(err: unknown) {
   return err instanceof Error ? err.message : "Unknown error";
 }
 
+function getDocumentSelectionToolbarState(
+  activeDoc: DocumentMeta | undefined,
+  documentElement: HTMLElement | null
+): SelectionToolbarState | null {
+  if (!activeDoc || !documentElement || typeof window === "undefined") return null;
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
+  const range = selection.getRangeAt(0);
+  const selectionNode =
+    range.commonAncestorContainer.nodeType === Node.TEXT_NODE
+      ? range.commonAncestorContainer.parentNode
+      : range.commonAncestorContainer;
+  if (!selectionNode || !documentElement.contains(selectionNode)) return null;
+
+  const selectedText = selection.toString().trim();
+  if (!selectedText) return null;
+
+  const rects = Array.from(range.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0);
+  const bounds = range.getBoundingClientRect();
+  const visualBounds = rects.length
+    ? rects.reduce(
+        (current, rect) => ({
+          top: Math.min(current.top, rect.top),
+          right: Math.max(current.right, rect.right),
+          bottom: Math.max(current.bottom, rect.bottom),
+          left: Math.min(current.left, rect.left)
+        }),
+        { top: rects[0].top, right: rects[0].right, bottom: rects[0].bottom, left: rects[0].left }
+      )
+    : { top: bounds.top, right: bounds.right, bottom: bounds.bottom, left: bounds.left };
+  const width = Math.max(0, visualBounds.right - visualBounds.left);
+  const height = Math.max(0, visualBounds.bottom - visualBounds.top);
+  if (!width && !height) return null;
+
+  const gutter = 12;
+  const estimatedToolbarWidth = 176;
+  const sideFits = visualBounds.right + gutter + estimatedToolbarWidth <= window.innerWidth - gutter;
+  if (sideFits) {
+    return {
+      selectedText,
+      placement: "side",
+      left: clamp(visualBounds.right + gutter, gutter, window.innerWidth - estimatedToolbarWidth - gutter),
+      top: clamp(visualBounds.top + height / 2, 72, window.innerHeight - 72)
+    };
+  }
+
+  return {
+    selectedText,
+    placement: "above",
+    left: clamp(visualBounds.left + width / 2, 180, window.innerWidth - 180),
+    top: clamp(visualBounds.top - gutter, 76, window.innerHeight - 24)
+  };
+}
+
 function renderDocumentHtml(content: string, highlights: DocumentHighlight[]) {
   const parsed = marked.parse(content);
   const html = typeof parsed === "string" ? parsed : "";
@@ -1965,7 +2318,12 @@ function applyThreadHighlights(html: string, highlights: DocumentHighlight[]) {
   template.innerHTML = html;
   const orderedHighlights = highlights
     .filter((highlight) => highlight.text.trim())
-    .sort((a, b) => Number(b.active) - Number(a.active) || b.text.length - a.text.length);
+    .sort(
+      (a, b) =>
+        Number(b.variant === "draft") - Number(a.variant === "draft") ||
+        Number(b.active) - Number(a.active) ||
+        b.text.length - a.text.length
+    );
   for (const highlight of orderedHighlights) {
     highlightFirstTextMatch(template.content, highlight);
   }
@@ -1978,7 +2336,7 @@ function highlightFirstTextMatch(root: DocumentFragment, highlight: DocumentHigh
     acceptNode(node) {
       if (!node.nodeValue?.includes(text)) return NodeFilter.FILTER_SKIP;
       const parent = node.parentElement;
-      if (parent?.closest("mark.thread-anchor")) return NodeFilter.FILTER_SKIP;
+      if (parent?.closest("mark.thread-anchor, mark.selection-draft-anchor")) return NodeFilter.FILTER_SKIP;
       return NodeFilter.FILTER_ACCEPT;
     }
   });
@@ -1995,8 +2353,13 @@ function highlightFirstTextMatch(root: DocumentFragment, highlight: DocumentHigh
   if (before) parent.insertBefore(document.createTextNode(before), node);
 
   const mark = document.createElement("mark");
-  mark.className = highlight.active ? "active thread-anchor" : "thread-anchor";
-  mark.dataset.threadId = highlight.id;
+  if (highlight.variant === "draft") {
+    mark.className = "selection-draft-anchor";
+    mark.dataset.selectionDraft = "true";
+  } else {
+    mark.className = highlight.active ? "active thread-anchor" : "thread-anchor";
+    mark.dataset.threadId = highlight.id;
+  }
   mark.textContent = text;
   parent.insertBefore(mark, node);
 
@@ -2063,6 +2426,19 @@ function sortAgentQueueJobs(jobs: AgentJob[]) {
 
 function isAgentJobActive(status: AgentJobStatus) {
   return status === "queued" || status === "running";
+}
+
+function sidebarChapterAgentJobsByPath(jobs: AgentJob[]) {
+  const jobsByPath = new Map<string, AgentJob>();
+  const seenPaths = new Set<string>();
+  for (const job of sortAgentJobs(jobs)) {
+    if (seenPaths.has(job.documentPath)) continue;
+    seenPaths.add(job.documentPath);
+    if (isAgentJobActive(job.status) || job.status === "completed") {
+      jobsByPath.set(job.documentPath, job);
+    }
+  }
+  return jobsByPath;
 }
 
 function agentButtonLabel(agent: AgentOption, job: AgentJob | undefined, alreadyAsked: boolean, mode: AgentRequestMode) {
