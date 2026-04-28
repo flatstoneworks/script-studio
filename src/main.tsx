@@ -368,12 +368,15 @@ function App() {
   }, []);
 
   const activeDoc = state?.documents.find((doc) => doc.path === activePath) ?? state?.documents[0];
-  const visibleThreads =
-    state?.threads.filter((thread) => {
-      const matchesDoc = activeDoc ? thread.documentPath === activeDoc.path : true;
-      const isHidden = ["accepted", "rejected", "resolved", "superseded", "removed"].includes(thread.status);
-      return matchesDoc && !isHidden;
-    }) ?? [];
+  const visibleThreads = React.useMemo(
+    () =>
+      state?.threads.filter((thread) => {
+        const matchesDoc = activeDoc ? thread.documentPath === activeDoc.path : true;
+        const isHidden = ["accepted", "rejected", "resolved", "superseded", "removed"].includes(thread.status);
+        return matchesDoc && !isHidden;
+      }) ?? [],
+    [activeDoc?.path, state?.threads]
+  );
 
   React.useEffect(() => {
     clearSelectionToolbar();
@@ -485,6 +488,7 @@ function App() {
     }
     return renderDocumentHtml(activeDoc?.content ?? "", highlights);
   }, [activeDoc?.content, activeDoc?.path, focusedThreadId, selectionCommentDraft, visibleThreads]);
+  const documentInnerHtml = React.useMemo(() => ({ __html: documentHtml }), [documentHtml]);
 
   const searchResults = React.useMemo(() => {
     if (!state || !query.trim()) return [];
@@ -850,10 +854,22 @@ function App() {
       return;
     }
     setSelectionToolbar(nextSelection);
-    setFocusedThreadId(null);
+  }
+
+  function refreshDocumentSelectionFromMouseUp(event: React.MouseEvent<HTMLElement>) {
+    if (event.detail > 1) return;
+    refreshDocumentSelection();
+  }
+
+  function preserveBlockSelectionFromDoubleClick(event: React.MouseEvent<HTMLElement>) {
+    if (event.button !== 0 || event.detail < 2) return;
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    if (!target?.closest("p, li, blockquote, h1, h2, h3, h4, h5, h6")) return;
+    event.preventDefault();
   }
 
   function selectDocumentBlockFromDoubleClick(event: React.MouseEvent<HTMLElement>) {
+    event.preventDefault();
     const target = event.target instanceof HTMLElement ? event.target : null;
     const block = target?.closest<HTMLElement>("p, li, blockquote, h1, h2, h3, h4, h5, h6");
     if (!block || !documentRef.current?.contains(block)) return;
@@ -935,6 +951,7 @@ function App() {
   }
 
   function focusThreadFromDocument(event: React.MouseEvent<HTMLElement>) {
+    if (event.detail > 1) return;
     const target = event.target instanceof HTMLElement ? event.target : null;
     const anchor = target?.closest<HTMLElement>("[data-thread-id]");
     const threadId = anchor?.dataset.threadId;
@@ -1273,11 +1290,12 @@ function App() {
             <article
               ref={documentRef}
               className="document"
-              onMouseUp={refreshDocumentSelection}
+              onMouseDown={preserveBlockSelectionFromDoubleClick}
+              onMouseUp={refreshDocumentSelectionFromMouseUp}
               onDoubleClick={selectDocumentBlockFromDoubleClick}
               onKeyUp={refreshDocumentSelection}
               onClick={focusThreadFromDocument}
-              dangerouslySetInnerHTML={{ __html: documentHtml }}
+              dangerouslySetInnerHTML={documentInnerHtml}
             />
           )}
           {selectionToolbar && !settingsOpen && (
@@ -1763,7 +1781,10 @@ const SelectionToolbar = React.forwardRef<
       style={{ top: toolbar.top, left: toolbar.left }}
       role="toolbar"
       aria-label="Selection actions"
-      onMouseDown={(event) => event.stopPropagation()}
+      onMouseDown={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
     >
       <div className="selection-toolbar-actions">
         <button onMouseDown={(event) => event.preventDefault()} onClick={addComment} disabled={Boolean(pendingAction)}>
